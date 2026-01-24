@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: vastra-ecommerce
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run dicia3.py --server.port=$PORT --server.address=0.0.0.0
+    envVars:
+      - key: DB_HOST
+        sync: false
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: DB_NAME
+        value: vastra
+      - key: DB_PORT
+        value: 3306
