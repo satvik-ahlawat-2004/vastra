@@ -162,22 +162,30 @@ Your GitHub repository should have:
 
 ```
 vastra-ecommerce/
-├── dicia3.py                 # Main application
-├── requirements.txt          # Python dependencies
-├── streamlit.toml           # Streamlit config
-├── Procfile                 # Heroku config
-├── render.yaml              # Render config
-├── setup.sh                 # Setup script
-├── .gitignore               # Git ignore rules
-├── .env.example             # Environment variables template
-├── vastra_database.sql      # Database schema
-├── README.md                # Project documentation
-├── DEPLOYMENT.md            # Deployment guide
-├── QUICK_DEPLOY.md          # Quick deployment guide
-├── GITHUB_SETUP.md          # This file
-├── RBAC_DESIGN.md           # RBAC documentation
-├── TROUBLESHOOTING.md       # Troubleshooting guide
-└── ... (other documentation files)
+├── dicia3.py                  # Main application
+├── requirements.txt           # Python dependencies
+├── streamlit.toml             # Streamlit config
+├── Procfile                   # Heroku config
+├── render.yaml                # Render config
+├── setup.sh                   # Setup script
+├── setup_github.sh            # GitHub setup script
+├── .gitignore                 # Git ignore rules
+├── .env.example               # Environment variables template
+├── README.md                  # Project overview
+├── sql/
+│   └── vastra_database.sql     # Database schema
+├── assets/
+│   ├── vastra.logo copy.png
+│   └── Vastra_cia_3.zip
+├── docs/
+│   ├── DEPLOYMENT.md
+│   ├── QUICK_DEPLOY.md
+│   ├── GITHUB_SETUP.md
+│   ├── RBAC_DESIGN.md
+│   ├── TROUBLESHOOTING.md
+│   └── ... (other documentation files)
+└── scripts/
+    └── ... (utility scripts)
 ```
 
 ---

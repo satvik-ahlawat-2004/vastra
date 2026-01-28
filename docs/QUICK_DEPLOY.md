@@ -22,7 +22,7 @@ git push -u origin main
    ```bash
    # Install PlanetScale CLI
    brew install planetscale/tap/pscale
-   pscale connect vastra --execute "source vastra_database.sql"
+   pscale connect vastra --execute "source sql/vastra_database.sql"
    ```
 
 **Option B: Railway MySQL**
@@ -53,12 +53,12 @@ git push -u origin main
 
 Connect to your MySQL database and run:
 ```sql
-source vastra_database.sql;
+source sql/vastra_database.sql;
 ```
 
 Or use MySQL client:
 ```bash
-mysql -h YOUR_HOST -u YOUR_USER -p vastra < vastra_database.sql
+mysql -h YOUR_HOST -u YOUR_USER -p vastra < sql/vastra_database.sql
 ```
 
 ### ✅ Done!
@@ -101,7 +101,7 @@ Your app is live at: `https://your-app-name.streamlit.app`
 
 6. Import database (get connection from Railway dashboard):
    ```bash
-   mysql -h $MYSQLHOST -u $MYSQLUSER -p$MYSQLPASSWORD $MYSQLDATABASE < vastra_database.sql
+   mysql -h $MYSQLHOST -u $MYSQLUSER -p$MYSQLPASSWORD $MYSQLDATABASE < sql/vastra_database.sql
    ```
 
 ---

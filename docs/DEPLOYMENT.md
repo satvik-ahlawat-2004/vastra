@@ -42,7 +42,7 @@ Streamlit Cloud is the easiest way to deploy Streamlit apps.
    - Sign up at https://planetscale.com
    - Create a new database
    - Get your connection string
-   - Import `vastra_database.sql` using MySQL client or PlanetScale dashboard
+  - Import `sql/vastra_database.sql` using MySQL client or PlanetScale dashboard
 
 3. **Deploy to Streamlit Cloud**
    - Go to https://share.streamlit.io
@@ -103,9 +103,9 @@ Railway provides easy deployment with built-in database support.
 
 5. **Import Database**
    - Get MySQL connection details from Railway dashboard
-   - Import `vastra_database.sql`:
+   - Import `sql/vastra_database.sql`:
    ```bash
-   mysql -h $MYSQLHOST -u $MYSQLUSER -p$MYSQLPASSWORD $MYSQLDATABASE < vastra_database.sql
+   mysql -h $MYSQLHOST -u $MYSQLUSER -p$MYSQLPASSWORD $MYSQLDATABASE < sql/vastra_database.sql
    ```
 
 ---
@@ -128,7 +128,7 @@ Render offers free tier hosting with easy setup.
 4. **Create MySQL Database**
    - In Render dashboard, create a new MySQL database
    - Note the connection details
-   - Import `vastra_database.sql`
+   - Import `sql/vastra_database.sql`
 
 5. **Deploy!**
 
@@ -184,7 +184,7 @@ Render offers free tier hosting with easy setup.
 3. **Get connection string**: Copy from dashboard
 4. **Import schema**: Use PlanetScale CLI or MySQL client
    ```bash
-   pscale connect your-database-name --execute "source vastra_database.sql"
+   pscale connect your-database-name --execute "source sql/vastra_database.sql"
    ```
 
 ### Using AWS RDS
@@ -194,7 +194,7 @@ Render offers free tier hosting with easy setup.
 3. **Get endpoint** from RDS dashboard
 4. **Import schema**:
    ```bash
-   mysql -h your-endpoint.rds.amazonaws.com -u admin -p vastra < vastra_database.sql
+   mysql -h your-endpoint.rds.amazonaws.com -u admin -p vastra < sql/vastra_database.sql
    ```
 
 ---
@@ -238,7 +238,7 @@ DB_PORT=3306
 
 ### Import Database Issues
 
-1. **Use MySQL client** to import `vastra_database.sql`
+1. **Use MySQL client** to import `sql/vastra_database.sql`
 2. **Check character encoding** (should be utf8mb4)
 3. **Verify all tables** are created
 

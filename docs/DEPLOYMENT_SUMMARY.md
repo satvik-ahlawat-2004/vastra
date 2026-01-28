@@ -74,7 +74,7 @@ Your project is now ready for deployment! Here's what has been set up:
 2. **Set up MySQL Database:**
    - Use PlanetScale (free): https://planetscale.com
    - Or Railway MySQL (free): https://railway.app
-   - Import `vastra_database.sql` to your database
+   - Import `sql/vastra_database.sql` to your database
 
 3. **Deploy on Streamlit Cloud:**
    - Go to https://share.streamlit.io
@@ -84,7 +84,7 @@ Your project is now ready for deployment! Here's what has been set up:
 
 4. **Import Database:**
    ```bash
-   mysql -h YOUR_HOST -u YOUR_USER -p vastra < vastra_database.sql
+   mysql -h YOUR_HOST -u YOUR_USER -p vastra < sql/vastra_database.sql
    ```
 
 ### Option 2: Railway (All-in-One)
@@ -125,7 +125,7 @@ DB_PORT=3306
 1. **Create MySQL database** (cloud provider)
 2. **Import schema:**
    ```bash
-   mysql -h HOST -u USER -p vastra < vastra_database.sql
+   mysql -h HOST -u USER -p vastra < sql/vastra_database.sql
    ```
 3. **Verify tables created:**
    ```sql
