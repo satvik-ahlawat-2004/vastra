@@ -5,6 +5,7 @@ import pandas as pd
 import time
 import random
 import json
+import hashlib
 import os
 from dotenv import load_dotenv
 import plotly.express as px
@@ -39,6 +40,7 @@ def get_connection():
                 port=db_port,
                 autocommit=False
             )
+            _ensure_database_selected(conn, db_name)
             return conn
         except Error as e:
             try:
@@ -57,21 +59,26 @@ def get_connection():
                 user=db_user,
                 password=password,
                 database=db_name,
-                port=db_port
+                port=db_port,
+                autocommit=False
             )
+            _ensure_database_selected(conn, db_name)
             return conn
         except Error as e:
             if e.errno == 1049:  # Database doesn't exist
-                create_database(password, db_host, db_user, db_port)
+                create_database(password, db_host, db_user, db_port, db_name)
                 # Try again after creating database
                 try:
-                    return mysql.connector.connect(
+                    conn = mysql.connector.connect(
                         host=db_host,
                         user=db_user,
                         password=password,
                         database=db_name,
-                        port=db_port
+                        port=db_port,
+                        autocommit=False
                     )
+                    _ensure_database_selected(conn, db_name)
+                    return conn
                 except:
                     continue
             elif e.errno == 1045:  # Access denied - wrong password
@@ -83,12 +90,26 @@ def get_connection():
     
     return None
 
-def create_database(password="", host="localhost", user="root", port=3306):
+
+def _ensure_database_selected(conn, db_name):
+    """Ensure the connection's default database is set (fixes 'No database selected' errors)."""
+    if not conn or not db_name:
+        return
+    try:
+        cur = conn.cursor()
+        cur.execute("USE `{}`".format(db_name.replace("`", "``")))
+        cur.close()
+    except Exception:
+        pass
+
+
+def create_database(password="", host="localhost", user="root", port=3306, db_name="vastra"):
     """Create database if it doesn't exist"""
     try:
         conn = mysql.connector.connect(host=host, user=user, password=password, port=port)
         cursor = conn.cursor()
-        cursor.execute("CREATE DATABASE IF NOT EXISTS vastra CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+        safe_name = db_name.replace("`", "``")
+        cursor.execute("CREATE DATABASE IF NOT EXISTS `{}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci".format(safe_name))
         conn.commit()
         conn.close()
     except Error as e:
@@ -518,6 +539,10 @@ def init_db():
             ('max_order_amount', '100000', 'number', 'orders', 'Maximum order amount in INR'),
             ('email_notifications_enabled', 'true', 'boolean', 'notifications', 'Enable email notifications'),
             ('sms_notifications_enabled', 'false', 'boolean', 'notifications', 'Enable SMS notifications'),
+            # Proof-of-Delivery (OTP)
+            ('pod_otp_ttl_minutes', '1440', 'number', 'delivery', 'OTP validity in minutes for proof of delivery'),
+            ('pod_max_attempts', '5', 'number', 'delivery', 'Max failed OTP attempts before escalation'),
+            ('pod_auto_rto_on_max_attempts', 'true', 'boolean', 'delivery', 'Auto-initiate RTO after max failed OTP attempts (delivery-safe)'),
         ]
         cursor.executemany("""
             INSERT INTO system_config (config_key, config_value, config_type, category, description)
@@ -1240,7 +1265,8 @@ def _cart_fingerprint(cart) -> str:
                 }
             )
         items = sorted(items, key=lambda x: (x["product_id"], x["size"], x["seller"], x["name"]))
-        return json.dumps(items, sort_keys=True, ensure_ascii=False)
+        raw = json.dumps(items, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
     except Exception:
         return ""
 
@@ -1426,8 +1452,9 @@ def update_status(order_id, status, delivery_email=None, user_email=None, user_t
         allowed_transitions = {
             "Placed": {"Packed", "Cancelled"},
             "Packed": {"Shipped", "Cancelled"},
-            "Shipped": {"Out for Delivery"},
-            "Out for Delivery": {"Delivered"},
+            "Shipped": {"Out for Delivery", "RTO Initiated"},
+            "Out for Delivery": {"Delivered", "RTO Initiated"},
+            "RTO Initiated": set(),
             "Delivered": set(),
             "Cancelled": set(),
         }
@@ -1450,7 +1477,7 @@ def update_status(order_id, status, delivery_email=None, user_email=None, user_t
         # Delivery partners can update assigned orders
         elif user_type == "Delivery" and (order.get('delivery_email') == user_email or order.get('status') == 'Shipped'):
             # Delivery ops: pickup/deliver only
-            if next_status in {"Out for Delivery", "Delivered"}:
+            if next_status in {"Out for Delivery", "Delivered", "RTO Initiated"}:
                 has_permission_to_update = True
         # Customers can cancel their own orders (if status is Placed)
         elif user_type == "Customer" and order.get('customer_email') == user_email and status == 'Cancelled':
@@ -1469,6 +1496,36 @@ def update_status(order_id, status, delivery_email=None, user_email=None, user_t
             cursor.execute("UPDATE orders SET status=%s, delivery_email=%s WHERE order_id=%s", (status, delivery_email, order_id))
         else:
             cursor.execute("UPDATE orders SET status=%s WHERE order_id=%s", (status, order_id))
+
+        # POD OTP: when rider picks up (Out for Delivery), generate an OTP for delivery confirmation.
+        if next_status == "Out for Delivery":
+            try:
+                ttl = int(get_system_config("pod_otp_ttl_minutes", 1440) or 1440)
+                ensure_active_delivery_otp(int(order_id), ttl_minutes=ttl)
+            except Exception:
+                pass
+
+        # COD collection: when marked Delivered, mark payment Completed if it was pending COD.
+        if next_status == "Delivered":
+            try:
+                pay_id = order.get("payment_id")
+                if pay_id:
+                    cursor.execute(
+                        "SELECT payment_method, payment_status FROM payments WHERE payment_id=%s",
+                        (pay_id,),
+                    )
+                    prow = cursor.fetchone()
+                    if prow:
+                        method = prow.get("payment_method")
+                        pstatus = prow.get("payment_status")
+                        if method == "Cash on Delivery" and pstatus == "Pending":
+                            cursor.execute(
+                                "UPDATE payments SET payment_status='Completed' WHERE payment_id=%s",
+                                (pay_id,),
+                            )
+                            log_audit(user_email, 'cod_collected', 'Payment', int(pay_id), 'Pending', 'Completed')
+            except Exception:
+                pass
         
         cursor.execute("INSERT INTO order_logs (order_id, status) VALUES (%s, %s)", (order_id, status))
         conn.commit()
@@ -1564,6 +1621,308 @@ def get_order_timeline(order_id: int):
         return cursor.fetchall() or []
     except Error:
         return []
+    finally:
+        conn.close()
+
+
+# ============ 4.8. DELIVERY ATTEMPTS / EXCEPTIONS (PRODUCTION-LIKE) ============
+def _ensure_delivery_attempts_table(cursor):
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS delivery_attempts (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            order_id INT NOT NULL,
+            stage ENUM('Pickup','Delivery') NOT NULL,
+            outcome ENUM('Success','Failed','Rescheduled','RTO') NOT NULL,
+            reason_code VARCHAR(60),
+            notes TEXT,
+            scheduled_for DATETIME NULL,
+            actor_email VARCHAR(100),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_order_stage (order_id, stage),
+            INDEX idx_created_at (created_at),
+            INDEX idx_outcome (outcome)
+        )
+        """
+    )
+
+
+def record_delivery_event(
+    order_id: int,
+    stage: str,
+    outcome: str,
+    reason_code: str = None,
+    notes: str = None,
+    scheduled_for=None,
+    actor_email: str = None,
+):
+    """Append an operational delivery event (attempt/reschedule/exception) for an order."""
+    conn = get_connection()
+    if not conn:
+        return False
+    try:
+        cursor = conn.cursor()
+        _ensure_delivery_attempts_table(cursor)
+        cursor.execute(
+            """
+            INSERT INTO delivery_attempts (order_id, stage, outcome, reason_code, notes, scheduled_for, actor_email)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                int(order_id),
+                stage,
+                outcome,
+                reason_code,
+                notes,
+                scheduled_for,
+                actor_email,
+            ),
+        )
+        conn.commit()
+        return True
+    except Error:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+    finally:
+        conn.close()
+
+
+def get_latest_delivery_event(order_id: int):
+    """Get latest delivery_attempts row for quick UI context."""
+    conn = get_connection()
+    if not conn:
+        return None
+    try:
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT *
+            FROM delivery_attempts
+            WHERE order_id=%s
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+            """,
+            (int(order_id),),
+        )
+        return cursor.fetchone()
+    except Error:
+        return None
+    finally:
+        conn.close()
+
+
+def count_failed_delivery_attempts(order_id: int, stage: str = "Delivery") -> int:
+    conn = get_connection()
+    if not conn:
+        return 0
+    try:
+        cursor = conn.cursor()
+        _ensure_delivery_attempts_table(cursor)
+        cursor.execute(
+            """
+            SELECT COUNT(*)
+            FROM delivery_attempts
+            WHERE order_id=%s AND stage=%s AND outcome='Failed'
+            """,
+            (int(order_id), stage),
+        )
+        row = cursor.fetchone()
+        return int(row[0]) if row else 0
+    except Error:
+        return 0
+    finally:
+        conn.close()
+
+
+# ============ 4.9. PROOF OF DELIVERY (OTP) ============
+def _ensure_delivery_otps_table(cursor):
+    # NOTE: Storing plaintext OTP is for demo UX only.
+    # In production, you'd store only a hash and deliver OTP via SMS/WhatsApp.
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS delivery_otps (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            order_id INT NOT NULL,
+            otp_code VARCHAR(10) NOT NULL,
+            expires_at DATETIME NULL,
+            attempts INT NOT NULL DEFAULT 0,
+            used_at DATETIME NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY uniq_order (order_id),
+            INDEX idx_expires (expires_at),
+            INDEX idx_used (used_at)
+        )
+        """
+    )
+
+
+def _generate_otp_code() -> str:
+    return f"{random.randint(0, 999999):06d}"
+
+
+def ensure_active_delivery_otp(order_id: int, ttl_minutes: int = 1440):
+    """Create an OTP for an order if none exists or if expired/used."""
+    conn = get_connection()
+    if not conn:
+        return None
+    try:
+        cursor = conn.cursor(dictionary=True)
+        _ensure_delivery_otps_table(cursor)
+
+        cursor.execute("SELECT * FROM delivery_otps WHERE order_id=%s", (int(order_id),))
+        row = cursor.fetchone()
+
+        now = datetime.now()
+        if row:
+            expires_at = row.get("expires_at")
+            used_at = row.get("used_at")
+            if used_at is None and (expires_at is None or expires_at >= now):
+                return row.get("otp_code")
+
+        otp = _generate_otp_code()
+        expires_at = now + timedelta(minutes=int(ttl_minutes))
+        cursor2 = conn.cursor()
+        _ensure_delivery_otps_table(cursor2)
+        cursor2.execute(
+            """
+            INSERT INTO delivery_otps (order_id, otp_code, expires_at, attempts, used_at)
+            VALUES (%s, %s, %s, 0, NULL)
+            ON DUPLICATE KEY UPDATE otp_code=VALUES(otp_code), expires_at=VALUES(expires_at), attempts=0, used_at=NULL
+            """,
+            (int(order_id), otp, expires_at),
+        )
+        conn.commit()
+        return otp
+    except Error:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
+    finally:
+        conn.close()
+
+
+def regenerate_delivery_otp(order_id: int, ttl_minutes: int = 1440):
+    """Force-generate a fresh OTP for an order (resets attempts/used_at)."""
+    conn = get_connection()
+    if not conn:
+        return None
+    try:
+        otp = _generate_otp_code()
+        expires_at = datetime.now() + timedelta(minutes=int(ttl_minutes))
+        cursor = conn.cursor()
+        _ensure_delivery_otps_table(cursor)
+        cursor.execute(
+            """
+            INSERT INTO delivery_otps (order_id, otp_code, expires_at, attempts, used_at)
+            VALUES (%s, %s, %s, 0, NULL)
+            ON DUPLICATE KEY UPDATE otp_code=VALUES(otp_code), expires_at=VALUES(expires_at), attempts=0, used_at=NULL
+            """,
+            (int(order_id), otp, expires_at),
+        )
+        conn.commit()
+        return otp
+    except Error:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
+    finally:
+        conn.close()
+
+
+def get_customer_delivery_otp(order_id: int, customer_email: str):
+    """Return OTP if the order belongs to the customer and OTP is active."""
+    conn = get_connection()
+    if not conn:
+        return None
+    try:
+        cursor = conn.cursor(dictionary=True)
+        _ensure_delivery_otps_table(cursor)
+        cursor.execute(
+            """
+            SELECT o.order_id, o.customer_email, o.status, d.otp_code, d.expires_at, d.used_at
+            FROM orders o
+            LEFT JOIN delivery_otps d ON d.order_id = o.order_id
+            WHERE o.order_id=%s AND o.customer_email=%s
+            """,
+            (int(order_id), customer_email),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        if row.get("status") != "Out for Delivery":
+            return None
+        if row.get("used_at") is not None:
+            return None
+        expires_at = row.get("expires_at")
+        if expires_at and expires_at < datetime.now():
+            return None
+        return row.get("otp_code")
+    except Error:
+        return None
+    finally:
+        conn.close()
+
+
+def verify_and_consume_delivery_otp(order_id: int, otp_input: str):
+    """Validate OTP and mark it used; increments attempts on failure.
+
+    Returns: (ok: bool, reason: str, attempts: int, max_attempts: int)
+    """
+    otp_input = (otp_input or "").strip()
+    max_attempts = int(get_system_config("pod_max_attempts", 5) or 5)
+    if not otp_input:
+        return False, "missing_otp", 0, max_attempts
+
+    conn = get_connection()
+    if not conn:
+        return False, "db_connection_failed", 0, max_attempts
+    try:
+        cursor = conn.cursor(dictionary=True)
+        _ensure_delivery_otps_table(cursor)
+        cursor.execute("SELECT * FROM delivery_otps WHERE order_id=%s", (int(order_id),))
+        row = cursor.fetchone()
+        if not row:
+            return False, "otp_not_found", 0, max_attempts
+        if row.get("used_at") is not None:
+            return False, "otp_already_used", int(row.get("attempts") or 0), max_attempts
+        expires_at = row.get("expires_at")
+        if expires_at and expires_at < datetime.now():
+            return False, "otp_expired", int(row.get("attempts") or 0), max_attempts
+
+        if otp_input != str(row.get("otp_code")):
+            cursor2 = conn.cursor()
+            cursor2.execute(
+                "UPDATE delivery_otps SET attempts = attempts + 1 WHERE order_id=%s",
+                (int(order_id),),
+            )
+            conn.commit()
+            # Re-read attempts for UI / escalation logic
+            cursor.execute("SELECT attempts FROM delivery_otps WHERE order_id=%s", (int(order_id),))
+            arow = cursor.fetchone()
+            attempts = int((arow or {}).get("attempts") or 0)
+            return False, "otp_invalid", attempts, max_attempts
+
+        cursor2 = conn.cursor()
+        cursor2.execute(
+            "UPDATE delivery_otps SET used_at=%s WHERE order_id=%s",
+            (datetime.now(), int(order_id)),
+        )
+        conn.commit()
+        return True, "otp_ok", int(row.get("attempts") or 0), max_attempts
+    except Error:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False, "db_error", 0, max_attempts
     finally:
         conn.close()
 
@@ -1870,7 +2229,7 @@ def get_supply_chain_kpis():
             dp.status as availability_status,
             COUNT(o.order_id) as total_deliveries,
             COUNT(CASE WHEN o.status = 'Delivered' THEN 1 END) as successful_deliveries,
-            COUNT(CASE WHEN o.status IN ('Shipped', 'Out for Delivery') THEN 1 END) as active_deliveries,
+            COUNT(CASE WHEN o.status IN ('Shipped', 'Out for Delivery', 'RTO Initiated') THEN 1 END) as active_deliveries,
             CASE 
                 WHEN COUNT(o.order_id) > 0 
                 THEN (COUNT(CASE WHEN o.status = 'Delivered' THEN 1 END) / COUNT(o.order_id)) * 100
@@ -2020,39 +2379,164 @@ def set_system_config(config_key, config_value, updated_by='system'):
         return False
 
 def get_all_system_configs(category=None):
-    """Get all system configurations, optionally filtered by category"""
+    """Get all system configurations, optionally filtered by category."""
     conn = get_connection()
     if not conn:
         return []
-    
     try:
         cursor = conn.cursor(dictionary=True)
         if category:
-            cursor.execute("""
+            cursor.execute(
+                """
                 SELECT config_key, config_value, config_type, category, description, updated_at, updated_by
-                FROM system_config WHERE category=%s ORDER BY config_key
-            """, (category,))
+                FROM system_config
+                WHERE category=%s
+                ORDER BY config_key
+                """,
+                (category,),
+            )
         else:
-            cursor.execute("""
+            cursor.execute(
+                """
                 SELECT config_key, config_value, config_type, category, description, updated_at, updated_by
-                FROM system_config ORDER BY category, config_key
-            """)
-        results = cursor.fetchall()
-        conn.close()
-        return results
+                FROM system_config
+                ORDER BY category, config_key
+                """
+            )
+        return cursor.fetchall() or []
     except Error:
-        if conn:
-            conn.close()
         return []
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# ============ 4.10. ADMIN ANALYTICS HELPERS (SQL-BACKED) ============
+def _to_dt_bounds(start_date, end_date):
+    """Convert date inputs to inclusive datetime bounds."""
+    start_dt = datetime.combine(start_date, datetime.min.time())
+    end_dt = datetime.combine(end_date, datetime.max.time())
+    return start_dt, end_dt
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _admin_query(sql: str, params: tuple = (), as_df: bool = True):
+    """Run a read-only admin analytics query and return DataFrame or list[dict]."""
+    conn = get_connection()
+    if not conn:
+        return pd.DataFrame() if as_df else []
+    try:
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(sql, params)
+        rows = cursor.fetchall() or []
+        return pd.DataFrame(rows) if as_df else rows
+    except Error:
+        return pd.DataFrame() if as_df else []
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _sql_block(title: str, sql: str, params: tuple):
+    """Show the exact SQL used for an analytics widget."""
+    with st.expander(f"SQL: {title}", expanded=False):
+        st.code(sql.strip())
+        if params:
+            st.caption(f"params = {params}")
+
+
+def _admin_list_tables():
+    conn = get_connection()
+    if not conn:
+        return []
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SHOW TABLES")
+        rows = cursor.fetchall() or []
+        return [r[0] for r in rows]
+    except Error:
+        return []
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _admin_table_columns(table_name: str):
+    conn = get_connection()
+    if not conn:
+        return []
+    try:
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(f"DESCRIBE `{table_name}`")
+        rows = cursor.fetchall() or []
+        return rows
+    except Error:
+        return []
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _admin_safe_table_name(table_name: str, allowed: list) -> str:
+    """Only allow selecting from tables that exist in DB (prevents injection)."""
+    return table_name if table_name in set(allowed or []) else None
+
+
+def _admin_fetch_table_page(table_name: str, page: int, page_size: int, search: str = "", show_sensitive: bool = False):
+    """Generic table browser with basic search on text-like columns."""
+    tables = _admin_list_tables()
+    table_name = _admin_safe_table_name(table_name, tables)
+    if not table_name:
+        return pd.DataFrame(), 0, ""
+
+    cols = _admin_table_columns(table_name)
+    col_names = [c.get("Field") for c in cols if c.get("Field")]
+    text_cols = [c.get("Field") for c in cols if str(c.get("Type", "")).lower().startswith(("varchar", "text", "char", "longtext", "mediumtext"))]
+
+    where = ""
+    params = []
+    if search and text_cols:
+        like = f"%{search.strip()}%"
+        where_parts = [f"`{c}` LIKE %s" for c in text_cols]
+        where = " WHERE " + " OR ".join(where_parts)
+        params = [like] * len(text_cols)
+
+    # Count total
+    sql_count = f"SELECT COUNT(*) AS cnt FROM `{table_name}`{where}"
+    df_count = _admin_query(sql_count, tuple(params))
+    total = int(df_count["cnt"].iloc[0]) if not df_count.empty else 0
+
+    offset = max(0, (int(page) - 1) * int(page_size))
+    sql_rows = f"SELECT * FROM `{table_name}`{where} ORDER BY 1 DESC LIMIT %s OFFSET %s"
+    df = _admin_query(sql_rows, tuple(params + [int(page_size), int(offset)]))
+
+    # Mask sensitive column by default
+    if table_name == "delivery_otps" and "otp_code" in df.columns and not show_sensitive:
+        df["otp_code"] = df["otp_code"].apply(lambda x: "******" if pd.notna(x) else x)
+
+    return df, total, sql_rows
 
 def insert_sample_scenario_data():
     """Insert all products into database"""
     conn = get_connection()
     if not conn:
         return False
-    
+    db_name = os.getenv("DB_NAME", "vastra")
+    try:
+        cur = conn.cursor()
+        cur.execute("USE `{}`".format(db_name.replace("`", "``")))
+        cur.close()
+    except Exception:
+        pass
     cursor = conn.cursor()
-    
     try:
         # Get existing products to avoid duplicates
         cursor.execute("SELECT seller_email, name, category FROM products")
@@ -2406,6 +2890,186 @@ def set_default_test_passwords():
         if conn:
             conn.close()
         pass  # Silently fail if there's an error
+
+
+def insert_50_users():
+    """Insert 50 sample customer users into the database with default password 'password123'.
+    Returns (success: bool, added: int, skipped: int) or False on connection failure."""
+    conn = get_connection()
+    if not conn:
+        return False
+    db_name = os.getenv("DB_NAME", "vastra")
+    try:
+        cur = conn.cursor()
+        cur.execute("USE `{}`".format(db_name.replace("`", "``")))
+        cur.close()
+    except Exception:
+        pass
+    default_password = "password123"
+    hashed = bcrypt.hashpw(default_password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    # 50 users: full_name, email, phone, address (unique emails)
+    users_50 = [
+        ("Priya Sharma", "customer01@vastra.com", "9876501001", "MG Road, Bangalore"),
+        ("Rahul Verma", "customer02@vastra.com", "9876501002", "Connaught Place, Delhi"),
+        ("Anita Patel", "customer03@vastra.com", "9876501003", "Bandra West, Mumbai"),
+        ("Vikram Singh", "customer04@vastra.com", "9876501004", "Salt Lake, Kolkata"),
+        ("Kavitha Reddy", "customer05@vastra.com", "9876501005", "Jubilee Hills, Hyderabad"),
+        ("Suresh Nair", "customer06@vastra.com", "9876501006", "Anna Nagar, Chennai"),
+        ("Meera Iyer", "customer07@vastra.com", "9876501007", "Vastrapur, Ahmedabad"),
+        ("Rajesh Kumar", "customer08@vastra.com", "9876501008", "Gomti Nagar, Lucknow"),
+        ("Deepa Menon", "customer09@vastra.com", "9876501009", "Koramangala, Bangalore"),
+        ("Arun Joshi", "customer10@vastra.com", "9876501010", "Andheri East, Mumbai"),
+        ("Lakshmi Rao", "customer11@vastra.com", "9876501011", "Saket, Delhi"),
+        ("Manoj Gupta", "customer12@vastra.com", "9876501012", "HSR Layout, Bangalore"),
+        ("Pooja Desai", "customer13@vastra.com", "9876501013", "Satellite, Ahmedabad"),
+        ("Karthik Pillai", "customer14@vastra.com", "9876501014", "T Nagar, Chennai"),
+        ("Neha Agarwal", "customer15@vastra.com", "9876501015", "Indiranagar, Bangalore"),
+        ("Sanjay Mehta", "customer16@vastra.com", "9876501016", "Powai, Mumbai"),
+        ("Divya Krishnan", "customer17@vastra.com", "9876501017", "Karol Bagh, Delhi"),
+        ("Amit Shah", "customer18@vastra.com", "9876501018", "Koregaon Park, Pune"),
+        ("Shruti Bhat", "customer19@vastra.com", "9876501019", "BTM Layout, Bangalore"),
+        ("Rohit Malhotra", "customer20@vastra.com", "9876501020", "Juhu, Mumbai"),
+        ("Nidhi Chopra", "customer21@vastra.com", "9876501021", "Rajouri Garden, Delhi"),
+        ("Aditya Kapoor", "customer22@vastra.com", "9876501022", "Whitefield, Bangalore"),
+        ("Swati Dixit", "customer23@vastra.com", "9876501023", "Borivali West, Mumbai"),
+        ("Varun Saxena", "customer24@vastra.com", "9876501024", "Lajpat Nagar, Delhi"),
+        ("Riya Nambiar", "customer25@vastra.com", "9876501025", "Marathahalli, Bangalore"),
+        ("Akash Trivedi", "customer26@vastra.com", "9876501026", "Thane West, Mumbai"),
+        ("Tanvi Rastogi", "customer27@vastra.com", "9876501027", "Dwarka, Delhi"),
+        ("Nikhil Banerjee", "customer28@vastra.com", "9876501028", "Park Street, Kolkata"),
+        ("Isha Sengupta", "customer29@vastra.com", "9876501029", "Electronic City, Bangalore"),
+        ("Karan Oberoi", "customer30@vastra.com", "9876501030", "Gurgaon Sector 29, Gurugram"),
+        ("Aisha Khan", "customer31@vastra.com", "9876501031", "Hauz Khas, Delhi"),
+        ("Ravi Subramanian", "customer32@vastra.com", "9876501032", "Adyar, Chennai"),
+        ("Preeti Venkatesh", "customer33@vastra.com", "9876501033", "JP Nagar, Bangalore"),
+        ("Harshad Dave", "customer34@vastra.com", "9876501034", "Navrangpura, Ahmedabad"),
+        ("Anjali Gowda", "customer35@vastra.com", "9876501035", "Malleshwaram, Bangalore"),
+        ("Vivek Sinha", "customer36@vastra.com", "9876501036", "Noida Sector 18, Noida"),
+        ("Sneha Menon", "customer37@vastra.com", "9876501037", "Chembur, Mumbai"),
+        ("Gaurav Tiwari", "customer38@vastra.com", "9876501038", "Vasant Kunj, Delhi"),
+        ("Pallavi Kulkarni", "customer39@vastra.com", "9876501039", "Baner, Pune"),
+        ("Rohan Bhatia", "customer40@vastra.com", "9876501040", "Indore Main, Indore"),
+        ("Kritika Jain", "customer41@vastra.com", "9876501041", "C Scheme, Jaipur"),
+        ("Abhishek Dutta", "customer42@vastra.com", "9876501042", "New Town, Kolkata"),
+        ("Sonali Mukherjee", "customer43@vastra.com", "9876501043", "Ballygunge, Kolkata"),
+        ("Rahul Bose", "customer44@vastra.com", "9876501044", "Salt Lake Sector V, Kolkata"),
+        ("Tanya Roy", "customer45@vastra.com", "9876501045", "Chandigarh Sector 17, Chandigarh"),
+        ("Vishal Chawla", "customer46@vastra.com", "9876501046", "Ludhiana Model Town, Ludhiana"),
+        ("Nandini Prasad", "customer47@vastra.com", "9876501047", "Banjara Hills, Hyderabad"),
+        ("Siddharth Reddy", "customer48@vastra.com", "9876501048", "Madhapur, Hyderabad"),
+        ("Ishita Ghosh", "customer49@vastra.com", "9876501049", "Bhowanipore, Kolkata"),
+        ("Ritwik Das", "customer50@vastra.com", "9876501050", "Lake Gardens, Kolkata"),
+    ]
+    added, skipped = 0, 0
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT email FROM users")
+        existing_emails = {row[0] for row in cursor.fetchall()}
+        for full_name, email, phone, address in users_50:
+            if email in existing_emails:
+                skipped += 1
+                continue
+            cursor.execute(
+                "INSERT INTO users (full_name, email, phone, address, password) VALUES (%s, %s, %s, %s, %s)",
+                (full_name, email, phone, address, hashed),
+            )
+            existing_emails.add(email)
+            added += 1
+            assign_role_to_user(email, "Customer", "Registered Customer", "system")
+        conn.commit()
+        conn.close()
+        return (True, added, skipped)
+    except Error as e:
+        if conn:
+            conn.rollback()
+            conn.close()
+        try:
+            st.error(f"Insert 50 users failed: {e}")
+        except Exception:
+            pass
+        return (False, added, skipped)
+
+
+def insert_80_orders():
+    """Insert 80 sample orders using existing users (customers) and products.
+    Each order has a corresponding payment. Returns (success: bool, added: int, message: str) or False on connection failure."""
+    conn = get_connection()
+    if not conn:
+        return False
+    db_name = os.getenv("DB_NAME", "vastra")
+    try:
+        cur = conn.cursor()
+        cur.execute("USE `{}`".format(db_name.replace("`", "``")))
+        cur.close()
+    except Exception:
+        pass
+    try:
+        cursor = conn.cursor(dictionary=True)
+        # Customers (email + address) - only users with Customer role
+        cursor.execute("""
+            SELECT u.email, COALESCE(u.address, 'Default Address') AS address
+            FROM users u
+            JOIN user_roles ur ON u.email = ur.user_email AND ur.is_active = 1
+            JOIN roles r ON ur.role_id = r.id
+            WHERE r.role_type = 'Customer'
+        """)
+        customers = cursor.fetchall()
+        # Products (seller_email, name, price, size_options)
+        cursor.execute("SELECT seller_email, name, price, size_options FROM products")
+        products = cursor.fetchall()
+        if not customers or not products:
+            conn.close()
+            return (False, 0, "Need at least one customer and one product. Insert 50 Users and run Insert Database first.")
+        added = 0
+        statuses = ["Placed", "Placed", "Placed", "Packed", "Packed", "Shipped", "Delivered", "Delivered"]
+        payment_methods = ["Credit Card", "Cash on Delivery", "UPI", "Debit Card"]
+        for _ in range(80):
+            cust = random.choice(customers)
+            prod = random.choice(products)
+            customer_email = cust["email"]
+            address = (cust["address"] or "Default Address")[:500]
+            seller_email = prod["seller_email"]
+            product_name = (prod["name"] or "Product")[:100]
+            price = float(prod["price"] or 0)
+            size_opts = (prod["size_options"] or "S,M,L").strip()
+            sizes = [s.strip() for s in size_opts.split(",") if s.strip()]
+            selected_size = sizes[random.randint(0, len(sizes) - 1)] if sizes else "M"
+            quantity = random.randint(1, 2)
+            total_price = round(price * quantity, 2)
+            payment_method = random.choice(payment_methods)
+            payment_status = "Pending" if payment_method == "Cash on Delivery" else "Completed"
+            if payment_method == "Cash on Delivery" and random.random() > 0.5:
+                payment_status = "Completed"
+            status = random.choice(statuses)
+            transaction_id = f"TXN{int(time.time())}{random.randint(10000, 99999)}"
+            cursor.execute("""
+                INSERT INTO payments (customer_email, amount, payment_method, payment_status, transaction_id)
+                VALUES (%s, %s, %s, %s, %s)
+            """, (customer_email, total_price, payment_method, payment_status, transaction_id))
+            payment_id = cursor.lastrowid
+            cursor.execute("""
+                INSERT INTO orders (customer_email, seller_email, product_name, selected_size, quantity, total_price, address, payment_id, status, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, DATE_SUB(NOW(), INTERVAL FLOOR(RAND() * 30) DAY))
+            """, (customer_email, seller_email, product_name, selected_size, quantity, total_price, address, payment_id, status))
+            order_id = cursor.lastrowid
+            cursor.execute("UPDATE payments SET order_id=%s WHERE payment_id=%s", (order_id, payment_id))
+            cursor.execute("INSERT INTO order_logs (order_id, status) VALUES (%s, %s)", (order_id, "Placed"))
+            if status != "Placed":
+                cursor.execute("INSERT INTO order_logs (order_id, status) VALUES (%s, %s)", (order_id, status))
+            added += 1
+        conn.commit()
+        conn.close()
+        return (True, added, f"Inserted {added} orders with payments. Orders use existing customer addresses and products.")
+    except Error as e:
+        if conn:
+            conn.rollback()
+            conn.close()
+        try:
+            st.error(f"Insert 80 orders failed: {e}")
+        except Exception:
+            pass
+        return (False, 0, str(e))
+
 
 def ensure_products_seeded():
     """Ensure all products are added to the database. Always checks and adds missing products."""
@@ -3675,6 +4339,10 @@ def main():
                                 c3.markdown(f"<span style='color:{color}'><b>{o['status']}</b></span>", unsafe_allow_html=True)
                                 st.progress(20 if o['status']=="Placed" else 50 if o['status']=="Packed" else 80 if o['status']=="Shipped" else 100)
 
+                                if o['status'] == 'Placed':
+                                    if st.button("Cancel order", key=f"cancel_order_{o['order_id']}"):
+                                        update_status(o['order_id'], 'Cancelled', user_email=user, user_type=role_type)
+
                                 with st.expander("📍 Track order"):
                                     timeline = get_order_timeline(o["order_id"])
                                     if not timeline:
@@ -3692,6 +4360,22 @@ def main():
                                             ts = t.get("updated_at")
                                             ts_str = ts.strftime("%Y-%m-%d %H:%M") if hasattr(ts, "strftime") else str(ts)
                                             st.write(f"- **{pretty.get(t.get('status'), t.get('status'))}** — {ts_str}")
+
+                                    # OTP for Proof of Delivery (demo): customer shares this with delivery partner
+                                    if o.get("status") == "Out for Delivery":
+                                        otp = get_customer_delivery_otp(o["order_id"], user)
+                                        if otp:
+                                            st.info(f"🔐 **Delivery OTP (share with rider): `{otp}`**")
+                                            st.caption("This OTP is required to mark the order as Delivered.")
+                                            if st.button("🔄 Regenerate OTP", key=f"regen_otp_{o['order_id']}"):
+                                                ttl = int(get_system_config("pod_otp_ttl_minutes", 1440) or 1440)
+                                                new_otp = regenerate_delivery_otp(o["order_id"], ttl_minutes=ttl)
+                                                if new_otp:
+                                                    log_audit(user, 'pod_otp_regenerated', 'Order', o['order_id'], None, 'OTP Regenerated')
+                                                    st.success(f"New OTP generated: `{new_otp}`")
+                                                    st.rerun()
+                                                else:
+                                                    st.error("Unable to regenerate OTP (DB error).")
                 else:
                     st.error("You don't have permission to view orders")
 
@@ -4167,7 +4851,7 @@ def main():
             if menu == "Active Deliveries":
                 st.subheader("🚚 Active Deliveries")
                 orders = get_orders(user, role_type, user, role_type)
-                active_orders = [o for o in orders if o['status'] in ['Shipped', 'Out for Delivery']]
+                active_orders = [o for o in orders if o['status'] in ['Shipped', 'Out for Delivery', 'RTO Initiated']]
                 
                 if not active_orders:
                     st.info("📦 No active deliveries at the moment.")
@@ -4214,6 +4898,69 @@ def main():
                                             st.success("✅ Order picked up! Status updated to 'Out for Delivery'")
                                             time.sleep(1)
                                             st.rerun()
+
+                                    with st.expander("⚠️ Pickup issue / reschedule"):
+                                        pickup_reason = st.selectbox(
+                                            "Reason",
+                                            [
+                                                "Seller not ready",
+                                                "Shop closed / not reachable",
+                                                "Parcel damaged at pickup",
+                                                "Wrong item / mismatch",
+                                                "Other",
+                                            ],
+                                            key=f"pick_reason_{o['order_id']}",
+                                        )
+                                        pickup_notes = st.text_area(
+                                            "Notes (optional)",
+                                            placeholder="Add details for operations/audit...",
+                                            key=f"pick_notes_{o['order_id']}",
+                                        )
+                                        rcol1, rcol2 = st.columns(2)
+                                        with rcol1:
+                                            reschedule_date = st.date_input(
+                                                "Reschedule date",
+                                                value=datetime.now().date(),
+                                                key=f"pick_resched_date_{o['order_id']}",
+                                            )
+                                        with rcol2:
+                                            reschedule_time = st.time_input(
+                                                "Reschedule time",
+                                                value=datetime.now().time().replace(second=0, microsecond=0),
+                                                key=f"pick_resched_time_{o['order_id']}",
+                                            )
+                                        scheduled_dt = datetime.combine(reschedule_date, reschedule_time)
+
+                                        b1, b2 = st.columns(2)
+                                        with b1:
+                                            if st.button("📝 Log pickup issue", key=f"log_pick_{o['order_id']}", use_container_width=True):
+                                                ok = record_delivery_event(
+                                                    o["order_id"],
+                                                    stage="Pickup",
+                                                    outcome="Failed",
+                                                    reason_code=pickup_reason,
+                                                    notes=pickup_notes,
+                                                    scheduled_for=scheduled_dt,
+                                                    actor_email=user,
+                                                )
+                                                if ok:
+                                                    st.toast("Pickup issue logged")
+                                                    st.rerun()
+                                                else:
+                                                    st.error("Could not log pickup issue (DB error).")
+                                        with b2:
+                                            if st.button("↩️ Initiate RTO", key=f"rto_pick_{o['order_id']}", use_container_width=True):
+                                                # Use RTO for serious issues like damage/mismatch/refusal at pickup
+                                                record_delivery_event(
+                                                    o["order_id"],
+                                                    stage="Pickup",
+                                                    outcome="RTO",
+                                                    reason_code=pickup_reason,
+                                                    notes=pickup_notes,
+                                                    scheduled_for=None,
+                                                    actor_email=user,
+                                                )
+                                                update_status(o["order_id"], "RTO Initiated", None, user, role_type)
                                 
                                 elif o['status'] == 'Out for Delivery':
                                     st.warning("🚚 In Transit")
@@ -4223,17 +4970,139 @@ def main():
                                         delivery_notes = st.text_area("Delivery Notes (Optional)", 
                                                                     placeholder="e.g., Delivered to customer, left at door, etc.",
                                                                     key=f"notes_{o['order_id']}")
+
+                                        otp_input = st.text_input(
+                                            "Delivery OTP *",
+                                            placeholder="Enter 6-digit OTP from customer",
+                                            key=f"otp_{o['order_id']}",
+                                        )
                                         
                                         if st.button("✅ Mark Delivered", key=f"del_{o['order_id']}", type="primary", use_container_width=True):
+                                            ok, reason, attempts, max_attempts = verify_and_consume_delivery_otp(o["order_id"], otp_input)
+                                            if not ok:
+                                                auto_rto = bool(get_system_config("pod_auto_rto_on_max_attempts", True))
+                                                if reason == "otp_invalid" and auto_rto and attempts >= max_attempts:
+                                                    # Admin-safe auto escalation: move to RTO via normal status update permission checks
+                                                    record_delivery_event(
+                                                        o["order_id"],
+                                                        stage="Delivery",
+                                                        outcome="RTO",
+                                                        reason_code="OTP Max Attempts",
+                                                        notes=f"Auto-RTO after {attempts} failed OTP attempts",
+                                                        scheduled_for=None,
+                                                        actor_email=user,
+                                                    )
+                                                    log_audit(user, 'pod_otp_max_attempts', 'Order', o['order_id'], None, f"Auto-RTO after {attempts} failed OTP attempts")
+                                                    update_status(o["order_id"], "RTO Initiated", None, user, role_type)
+                                                    st.stop()
+
+                                                msg_map = {
+                                                    "missing_otp": "Please enter the OTP.",
+                                                    "otp_not_found": "OTP not generated yet for this order.",
+                                                    "otp_expired": "OTP expired. Ask customer to refresh / regenerate.",
+                                                    "otp_already_used": "OTP already used for this order.",
+                                                    "otp_invalid": f"Invalid OTP. Failed attempts: {attempts}/{max_attempts}",
+                                                    "db_connection_failed": "Database connection failed.",
+                                                    "db_error": "Unable to verify OTP (DB error).",
+                                                }
+                                                st.error(msg_map.get(reason, "Unable to verify OTP."))
+                                                st.stop()
+
                                             if update_status(o['order_id'], "Delivered", None, user, role_type):
                                                 # Log delivery notes if provided
                                                 if delivery_notes:
                                                     log_audit(user, 'delivery_completed', 'Order', o['order_id'], 
                                                              o['status'], f"Delivered - Notes: {delivery_notes}")
+                                                log_audit(user, 'pod_otp_verified', 'Order', o['order_id'], None, 'OTP Verified')
                                                 st.success("✅ Order marked as delivered!")
                                                 st.balloons()
                                                 time.sleep(1)
                                                 st.rerun()
+
+                                    with st.expander("⚠️ Delivery issue / reschedule / RTO"):
+                                        issue = st.selectbox(
+                                            "Issue type",
+                                            [
+                                                "Customer unreachable",
+                                                "Address issue",
+                                                "Customer requested reschedule",
+                                                "Customer refused delivery",
+                                                "Damaged in transit",
+                                                "Other",
+                                            ],
+                                            key=f"del_issue_{o['order_id']}",
+                                        )
+                                        issue_notes = st.text_area(
+                                            "Notes (optional)",
+                                            placeholder="Add details (call attempts, landmark, etc.)",
+                                            key=f"del_issue_notes_{o['order_id']}",
+                                        )
+                                        dcol1, dcol2 = st.columns(2)
+                                        with dcol1:
+                                            resched_date = st.date_input(
+                                                "Next attempt date",
+                                                value=datetime.now().date(),
+                                                key=f"del_resched_date_{o['order_id']}",
+                                            )
+                                        with dcol2:
+                                            resched_time = st.time_input(
+                                                "Next attempt time",
+                                                value=datetime.now().time().replace(second=0, microsecond=0),
+                                                key=f"del_resched_time_{o['order_id']}",
+                                            )
+                                        next_dt = datetime.combine(resched_date, resched_time)
+
+                                        max_attempts = int(get_system_config("max_delivery_attempts", 3) or 3)
+                                        failed_attempts = count_failed_delivery_attempts(o["order_id"], stage="Delivery")
+                                        st.caption(f"Failed delivery attempts: {failed_attempts} / {max_attempts}")
+
+                                        cbtn1, cbtn2 = st.columns(2)
+                                        with cbtn1:
+                                            if st.button("📝 Log failed attempt", key=f"log_del_fail_{o['order_id']}", use_container_width=True):
+                                                ok = record_delivery_event(
+                                                    o["order_id"],
+                                                    stage="Delivery",
+                                                    outcome="Failed",
+                                                    reason_code=issue,
+                                                    notes=issue_notes,
+                                                    scheduled_for=next_dt,
+                                                    actor_email=user,
+                                                )
+                                                if ok:
+                                                    st.toast("Delivery attempt logged")
+                                                    st.rerun()
+                                                else:
+                                                    st.error("Could not log delivery attempt (DB error).")
+                                        with cbtn2:
+                                            if st.button("↩️ Initiate RTO", key=f"rto_del_{o['order_id']}", use_container_width=True):
+                                                record_delivery_event(
+                                                    o["order_id"],
+                                                    stage="Delivery",
+                                                    outcome="RTO",
+                                                    reason_code=issue,
+                                                    notes=issue_notes,
+                                                    scheduled_for=None,
+                                                    actor_email=user,
+                                                )
+                                                update_status(o["order_id"], "RTO Initiated", None, user, role_type)
+
+                                elif o["status"] == "RTO Initiated":
+                                    st.error("↩️ RTO Initiated")
+                                    st.caption("This order is marked for return-to-origin. Contact Admin/Seller for next steps.")
+
+                            # Latest operational note (if any)
+                            latest_event = get_latest_delivery_event(o["order_id"])
+                            if latest_event:
+                                ts = latest_event.get("created_at")
+                                ts_str = ts.strftime("%Y-%m-%d %H:%M") if hasattr(ts, "strftime") else str(ts)
+                                sched = latest_event.get("scheduled_for")
+                                sched_str = (
+                                    sched.strftime("%Y-%m-%d %H:%M") if hasattr(sched, "strftime") else (str(sched) if sched else "")
+                                )
+                                extra = f" • Next: {sched_str}" if sched_str else ""
+                                st.caption(
+                                    f"Last update: {latest_event.get('stage')} • {latest_event.get('outcome')} • {latest_event.get('reason_code') or ''} ({ts_str}){extra}"
+                                )
                             
                             st.divider()
             
@@ -4291,7 +5160,7 @@ def main():
                     total_delivered = cursor.fetchone()['total']
                     
                     # Active deliveries
-                    cursor.execute("SELECT COUNT(*) as total FROM orders WHERE delivery_email=%s AND status IN ('Shipped', 'Out for Delivery')", (user,))
+                    cursor.execute("SELECT COUNT(*) as total FROM orders WHERE delivery_email=%s AND status IN ('Shipped', 'Out for Delivery', 'RTO Initiated')", (user,))
                     active = cursor.fetchone()['total']
                     
                     # Total revenue delivered
@@ -4374,7 +5243,7 @@ def main():
                             total = cursor.fetchone()['total']
                             st.metric("Total Deliveries", total)
                             
-                            cursor.execute("SELECT COUNT(*) as active FROM orders WHERE delivery_email=%s AND status IN ('Shipped', 'Out for Delivery')", (user,))
+                            cursor.execute("SELECT COUNT(*) as active FROM orders WHERE delivery_email=%s AND status IN ('Shipped', 'Out for Delivery', 'RTO Initiated')", (user,))
                             active = cursor.fetchone()['active']
                             st.metric("Active Deliveries", active)
                         
@@ -4385,39 +5254,280 @@ def main():
 
         # === ADMIN ===
         elif role_type == "Admin":
-            menu = st.sidebar.radio("Menu", ["Dashboard", "Users", "Orders", "Payments", "Sellers", "Analytics", "Supply Chain", "System", "Audit Logs"], key="admin_menu")
+            menu = st.sidebar.radio(
+                "Menu",
+                ["Dashboard", "Database Explorer", "Sellers", "Analytics", "Supply Chain", "System", "Audit Logs"],
+                key="admin_menu",
+            )
             
             if menu == "Dashboard":
                 st.title("🔐 Admin Dashboard")
                 st.write(f"**Role:** {role_name}")
                 
-                # Database Insertion Button
+                # Database insertion: one button for products + users + orders
                 st.subheader("📊 Database Management")
-                if st.button("Insert Database", type="primary"):
-                    with st.spinner("Inserting products into database..."):
-                        result = insert_sample_scenario_data()
-                        if isinstance(result, tuple) and result[0]:
-                            added, skipped = result[1], result[2]
-                            st.success(f"✅ Database insertion successful! Added {added} products. Skipped {skipped} duplicates.")
-                            time.sleep(2)
-                            st.rerun()
-                        elif result:
-                            st.success("✅ Products inserted into database successfully!")
-                            time.sleep(2)
-                            st.rerun()
-                        else:
-                            st.error("❌ Failed to insert products into database")
+                st.caption("**Insert Database** populates: Products + 50 Users + 80 Orders (with payments). User login password: **password123**.")
+                if st.button("Insert Database", type="primary", key="admin_insert_db"):
+                    progress = st.progress(0)
+                    status_placeholder = st.empty()
+                    products_ok, users_added, users_skipped, orders_added, orders_msg = False, 0, 0, 0, ""
+                    # 1. Products
+                    status_placeholder.info("Inserting products...")
+                    progress.progress(20)
+                    result_prod = insert_sample_scenario_data()
+                    if isinstance(result_prod, tuple) and result_prod[0]:
+                        products_ok = True
+                    elif result_prod:
+                        products_ok = True
+                    # 2. Users
+                    status_placeholder.info("Inserting 50 users...")
+                    progress.progress(50)
+                    result_usr = insert_50_users()
+                    if isinstance(result_usr, tuple) and result_usr[0]:
+                        users_added, users_skipped = result_usr[1], result_usr[2]
+                    # 3. Orders (needs products + users)
+                    status_placeholder.info("Inserting 80 orders (with payments)...")
+                    progress.progress(80)
+                    result_ord = insert_80_orders()
+                    if isinstance(result_ord, tuple) and result_ord[0]:
+                        orders_added = result_ord[1]
+                        orders_msg = result_ord[2]
+                    progress.progress(100)
+                    status_placeholder.empty()
+                    # One clear summary
+                    parts = []
+                    if products_ok:
+                        parts.append("products")
+                    if result_usr is not False and isinstance(result_usr, tuple):
+                        parts.append(f"**{users_added}** users (skipped {users_skipped} existing)")
+                    if result_ord is not False and isinstance(result_ord, tuple) and result_ord[0]:
+                        parts.append(f"**{orders_added}** orders with payments")
+                    if products_ok and parts:
+                        st.success("✅ **Database populated:** " + " · ".join(parts) + ". User password: **password123**. View in **Existing Dataset** below or **Database Explorer**.")
+                        if result_ord is not False and isinstance(result_ord, tuple) and not result_ord[0]:
+                            st.warning(f"Orders: {orders_msg}")
+                    elif not products_ok:
+                        st.error("❌ Failed to insert products. Check database connection.")
+                    else:
+                        st.warning(f"⚠️ Products inserted. Users: {users_added} added, {users_skipped} skipped. Orders: {orders_msg}")
+                    time.sleep(2)
+                    st.rerun()
                 
                 st.divider()
                 
                 # Show metrics based on permissions
                 if has_permission(user, role_type, 'order.view.all'):
                     conn = get_connection()
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT COUNT(*) FROM orders")
-                    total_orders = cursor.fetchone()[0]
-                    st.metric("Total Orders", total_orders)
-                    conn.close()
+                    if conn:
+                        cursor = conn.cursor()
+                        cursor.execute("SELECT COUNT(*) FROM orders")
+                        total_orders = cursor.fetchone()[0]
+                        st.metric("Total Orders", total_orders)
+                        conn.close()
+                
+                # Existing dataset on Dashboard (users, products, orders, payments)
+                st.subheader("📋 Existing Dataset (Live from DB)")
+                conn_dash = get_connection()
+                if conn_dash:
+                    try:
+                        cursor_dash = conn_dash.cursor(dictionary=True)
+                        limit = 500
+                        
+                        with st.expander("👥 Users", expanded=False):
+                            cursor_dash.execute(
+                                "SELECT id, full_name, email, phone, address FROM users ORDER BY id DESC LIMIT %s",
+                                (limit,),
+                            )
+                            users_rows = cursor_dash.fetchall()
+                            if users_rows:
+                                st.caption(f"Showing {len(users_rows)} users (latest first)")
+                                st.dataframe(users_rows, use_container_width=True, hide_index=True)
+                            else:
+                                st.info("No users in the database yet. Use **Insert Database** above to seed.")
+                        
+                        with st.expander("🛍️ Products", expanded=True):
+                            cursor_dash.execute(
+                                "SELECT id, seller_email, name, category, price, size_options, image_url FROM products ORDER BY id DESC LIMIT %s",
+                                (limit,),
+                            )
+                            products_rows = cursor_dash.fetchall()
+                            if products_rows:
+                                st.caption(f"Showing {len(products_rows)} products (latest first)")
+                                st.dataframe(products_rows, use_container_width=True, hide_index=True)
+                            else:
+                                st.info("No products in the database yet. Use **Insert Database** to seed.")
+                        
+                        with st.expander("📦 Orders", expanded=False):
+                            cursor_dash.execute(
+                                """
+                                SELECT o.order_id, o.created_at, o.status, o.customer_email, o.seller_email,
+                                       o.product_name, o.selected_size, o.quantity, o.total_price, o.address
+                                FROM orders o
+                                ORDER BY o.created_at DESC
+                                LIMIT %s
+                                """,
+                                (limit,),
+                            )
+                            orders_rows = cursor_dash.fetchall()
+                            if orders_rows:
+                                st.caption(f"Showing {len(orders_rows)} orders (latest first)")
+                                st.dataframe(orders_rows, use_container_width=True, hide_index=True)
+                            else:
+                                st.info("No orders yet.")
+                        
+                        with st.expander("💳 Payments", expanded=False):
+                            cursor_dash.execute(
+                                """
+                                SELECT payment_id, order_id, customer_email, amount, payment_method,
+                                       payment_status, transaction_id, payment_date
+                                FROM payments
+                                ORDER BY payment_date DESC
+                                LIMIT %s
+                                """,
+                                (limit,),
+                            )
+                            payments_rows = cursor_dash.fetchall()
+                            if payments_rows:
+                                st.caption(f"Showing {len(payments_rows)} payments (latest first)")
+                                st.dataframe(payments_rows, use_container_width=True, hide_index=True)
+                            else:
+                                st.info("No payments yet.")
+                    except Error as e:
+                        st.error(f"Could not load dataset: {e}")
+                    finally:
+                        try:
+                            conn_dash.close()
+                        except Exception:
+                            pass
+                else:
+                    st.warning("Database connection failed. Cannot show existing dataset.")
+
+            elif menu == "Database Explorer":
+                if has_permission(user, role_type, "system.audit") or has_permission(user, role_type, "analytics.view.platform") or has_permission(user, role_type, "order.view.all"):
+                    st.title("🗄️ Admin Database Explorer")
+                    st.caption("Browse live MySQL tables (existing + newly inserted).")
+
+                    tables = _admin_list_tables()
+                    if not tables:
+                        st.error("Database connection failed or no tables found.")
+                    else:
+                        # Quick totals
+                        st.subheader("Quick totals")
+                        key_tables = ["products", "orders", "payments", "users", "sellers", "delivery_partners"]
+                        cols = st.columns(len(key_tables))
+                        for idx, t in enumerate(key_tables):
+                            with cols[idx]:
+                                if t in tables:
+                                    dfc = _admin_query(f"SELECT COUNT(*) AS cnt FROM `{t}`", ())
+                                    cols[idx].metric(t, int(dfc["cnt"].iloc[0]) if not dfc.empty else 0)
+                                else:
+                                    cols[idx].metric(t, "—")
+
+                        st.divider()
+
+                        view_tab1, view_tab2, view_tab3 = st.tabs(["🔎 Browse Table", "🧩 Joined Views", "📤 Export"])
+
+                        with view_tab1:
+                            st.subheader("Browse any table")
+                            tcol1, tcol2, tcol3, tcol4 = st.columns([2, 2, 1, 1])
+                            with tcol1:
+                                selected_table = st.selectbox("Table", options=sorted(tables), key="dbx_table")
+                            with tcol2:
+                                search = st.text_input("Search (text columns)", value="", key="dbx_search")
+                            with tcol3:
+                                page_size = st.selectbox("Page size", [25, 50, 100, 200], index=1, key="dbx_ps")
+                            with tcol4:
+                                show_sensitive = st.checkbox("Show sensitive", value=False, help="Unmask sensitive columns like OTPs", key="dbx_sensitive")
+
+                            st.session_state.setdefault("dbx_page", 1)
+                            total_df, total_count, sql_rows = None, 0, ""
+                            df, total_count, sql_rows = _admin_fetch_table_page(
+                                selected_table,
+                                int(st.session_state["dbx_page"]),
+                                int(page_size),
+                                search=search,
+                                show_sensitive=show_sensitive,
+                            )
+
+                            max_pages = max(1, (int(total_count) + int(page_size) - 1) // int(page_size))
+                            if st.session_state["dbx_page"] > max_pages:
+                                st.session_state["dbx_page"] = max_pages
+
+                            p1, p2, p3 = st.columns([1, 2, 1])
+                            with p1:
+                                if st.button("← Prev", disabled=(st.session_state["dbx_page"] <= 1), key="dbx_prev"):
+                                    st.session_state["dbx_page"] = max(1, int(st.session_state["dbx_page"]) - 1)
+                                    st.rerun()
+                            with p2:
+                                st.write(f"Page {st.session_state['dbx_page']} of {max_pages} • Rows: {total_count}")
+                            with p3:
+                                if st.button("Next →", disabled=(st.session_state["dbx_page"] >= max_pages), key="dbx_next"):
+                                    st.session_state["dbx_page"] = min(max_pages, int(st.session_state["dbx_page"]) + 1)
+                                    st.rerun()
+
+                            st.dataframe(df, use_container_width=True, hide_index=True)
+
+                            # SQL transparency
+                            where_hint = "Search filters apply to text columns via LIKE."
+                            with st.expander("SQL used for this table page"):
+                                st.caption(where_hint)
+                                st.code(sql_rows.strip() if sql_rows else f"SELECT * FROM `{selected_table}` ...")
+
+                            with st.expander("Table schema (DESCRIBE)"):
+                                schema_rows = _admin_table_columns(selected_table)
+                                if schema_rows:
+                                    st.dataframe(pd.DataFrame(schema_rows), use_container_width=True, hide_index=True)
+                                else:
+                                    st.info("Unable to load schema.")
+
+                        with view_tab2:
+                            st.subheader("Joined views (business-friendly)")
+
+                            st.markdown("**Orders + Payments (latest 500)**")
+                            sql_join_orders = """
+                            SELECT o.order_id, o.created_at, o.status,
+                                   o.customer_email, o.seller_email, o.delivery_email,
+                                   o.product_name, o.selected_size, o.quantity, o.total_price,
+                                   p.payment_method, p.payment_status, p.transaction_id, p.amount
+                            FROM orders o
+                            LEFT JOIN payments p ON p.payment_id = o.payment_id
+                            ORDER BY o.created_at DESC
+                            LIMIT 500
+                            """
+                            join_df = _admin_query(sql_join_orders, ())
+                            st.dataframe(join_df, use_container_width=True, hide_index=True)
+                            _sql_block("Orders + Payments", sql_join_orders, ())
+
+                            st.divider()
+                            st.markdown("**Latest delivery exceptions (delivery_attempts)**")
+                            if "delivery_attempts" in tables:
+                                sql_da = """
+                                SELECT *
+                                FROM delivery_attempts
+                                ORDER BY created_at DESC, id DESC
+                                LIMIT 500
+                                """
+                                da_df = _admin_query(sql_da, ())
+                                st.dataframe(da_df, use_container_width=True, hide_index=True)
+                                _sql_block("Delivery attempts", sql_da, ())
+                            else:
+                                st.info("No delivery_attempts table found yet.")
+
+                        with view_tab3:
+                            st.subheader("Export")
+                            st.caption("Download current table page as CSV.")
+                            if selected_table:
+                                if df is None or df.empty:
+                                    st.info("No rows on this page to export.")
+                                else:
+                                    st.download_button(
+                                        f"⬇️ Download {selected_table}_page.csv",
+                                        data=df.to_csv(index=False).encode("utf-8"),
+                                        file_name=f"{selected_table}_page.csv",
+                                        mime="text/csv",
+                                    )
+                else:
+                    st.error("You don't have permission to access Database Explorer")
             
             elif menu == "Users":
                 if has_permission(user, role_type, 'user.view.other'):
@@ -4604,98 +5714,674 @@ def main():
             
             elif menu == "Analytics":
                 if has_permission(user, role_type, 'analytics.view.platform'):
-                    st.title("📊 Platform Analytics Dashboard")
-                    
-                    kpis = get_admin_kpis()
-                    if kpis:
-                        # KPI Cards
-                        col1, col2, col3, col4 = st.columns(4)
-                        with col1:
-                            st.metric("Total Revenue", f"₹{kpis['total_revenue']:.2f}")
-                        with col2:
-                            st.metric("Total Orders", kpis['total_orders'])
-                        with col3:
-                            st.metric("Total Customers", kpis['total_customers'])
-                        with col4:
-                            st.metric("Total Sellers", kpis['total_sellers'])
-                        
+                    st.title("📊 Admin Control Tower (Analytics)")
+
+                    # Ensure optional operational tables exist for analytics queries
+                    try:
+                        conn_e = get_connection()
+                        if conn_e:
+                            cur_e = conn_e.cursor()
+                            _ensure_delivery_attempts_table(cur_e)
+                            _ensure_delivery_otps_table(cur_e)
+                            _ensure_checkout_attempts_table(cur_e)
+                            conn_e.commit()
+                            conn_e.close()
+                    except Exception:
+                        pass
+
+                    st.caption("All widgets below are generated from live MySQL queries.")
+
+                    # Global filters
+                    f1, f2, f3 = st.columns([1, 1, 2])
+                    with f1:
+                        start_date = st.date_input("From", value=(datetime.now().date() - timedelta(days=30)), key="admin_ana_from")
+                    with f2:
+                        end_date = st.date_input("To", value=datetime.now().date(), key="admin_ana_to")
+                    with f3:
+                        refresh = st.button("🔄 Refresh cache", help="Force refresh cached analytics queries")
+                    if refresh:
+                        try:
+                            st.cache_data.clear()
+                        except Exception:
+                            pass
+
+                    start_dt, end_dt = _to_dt_bounds(start_date, end_date)
+                    params_window = (start_dt, end_dt)
+                    # Previous period (same length) for MoM comparison
+                    days_diff = (end_date - start_date).days or 30
+                    end_prev = start_date - timedelta(days=1)
+                    start_prev = end_prev - timedelta(days=days_diff)
+                    start_dt_prev, end_dt_prev = _to_dt_bounds(start_prev, end_prev)
+                    params_prev = (start_dt_prev, end_dt_prev)
+
+                    # ---------- EXECUTIVE SUMMARY (Top of dashboard) ----------
+                    st.markdown("---")
+                    st.subheader("📌 Executive Summary")
+                    st.caption("High-level snapshot for CXOs. All metrics respect the date filter above.")
+                    sql_gmv = """
+                    SELECT COALESCE(SUM(total_price), 0) AS gmv FROM orders
+                    WHERE status='Delivered' AND created_at BETWEEN %s AND %s
+                    """
+                    sql_orders = """
+                    SELECT COUNT(*) AS orders FROM orders WHERE created_at BETWEEN %s AND %s
+                    """
+                    sql_aov = """
+                    SELECT COALESCE(AVG(total_price), 0) AS aov FROM orders WHERE created_at BETWEEN %s AND %s
+                    """
+                    sql_customers = "SELECT COUNT(DISTINCT email) AS customers FROM users"
+                    sql_sellers = "SELECT COUNT(DISTINCT email) AS sellers FROM sellers"
+                    sql_fulfilment = """
+                    SELECT COUNT(CASE WHEN status='Delivered' THEN 1 END) AS delivered,
+                           COUNT(CASE WHEN status NOT IN ('Cancelled','RTO Initiated') THEN 1 END) AS eligible
+                    FROM orders WHERE created_at BETWEEN %s AND %s
+                    """
+                    sql_pay_success = """
+                    SELECT COUNT(CASE WHEN payment_status='Completed' THEN 1 END) AS completed, COUNT(*) AS total
+                    FROM payments WHERE payment_date BETWEEN %s AND %s
+                    """
+                    gmv_df = _admin_query(sql_gmv, params_window)
+                    orders_df = _admin_query(sql_orders, params_window)
+                    aov_df = _admin_query(sql_aov, params_window)
+                    customers_df = _admin_query(sql_customers, ())
+                    sellers_df = _admin_query(sql_sellers, ())
+                    fulfil_df = _admin_query(sql_fulfilment, params_window)
+                    pay_ok_df = _admin_query(sql_pay_success, params_window)
+                    gmv_prev = _admin_query(sql_gmv, params_prev)
+                    orders_prev = _admin_query(sql_orders, params_prev)
+                    gmv_val = float(gmv_df['gmv'].iloc[0]) if not gmv_df.empty else 0
+                    orders_val = int(orders_df['orders'].iloc[0]) if not orders_df.empty else 0
+                    gmv_prev_val = float(gmv_prev['gmv'].iloc[0]) if not gmv_prev.empty else 0
+                    orders_prev_val = int(orders_prev['orders'].iloc[0]) if not orders_prev.empty else 0
+                    delta_gmv = ((gmv_val - gmv_prev_val) / gmv_prev_val * 100) if gmv_prev_val else None
+                    delta_orders = ((orders_val - orders_prev_val) / orders_prev_val * 100) if orders_prev_val else None
+                    delivered = int(fulfil_df['delivered'].iloc[0]) if not fulfil_df.empty and 'delivered' in fulfil_df.columns else 0
+                    eligible = int(fulfil_df['eligible'].iloc[0]) if not fulfil_df.empty and 'eligible' in fulfil_df.columns else 0
+                    fulfilment_pct = (delivered / eligible * 100) if eligible else 0
+                    pay_ok = int(pay_ok_df['completed'].iloc[0]) if not pay_ok_df.empty and 'completed' in pay_ok_df.columns else 0
+                    pay_tot = int(pay_ok_df['total'].iloc[0]) if not pay_ok_df.empty and 'total' in pay_ok_df.columns else 0
+                    payment_success_pct = (pay_ok / pay_tot * 100) if pay_tot else 0
+                    k1, k2, k3, k4, k5, k6 = st.columns(6)
+                    k1.metric("GMV (Delivered)", f"₹{gmv_val:,.2f}", f"{delta_gmv:+.1f}% vs prev" if delta_gmv is not None else None)
+                    k2.metric("Orders", f"{orders_val:,}", f"{delta_orders:+.1f}% vs prev" if delta_orders is not None else None)
+                    k3.metric("AOV", f"₹{float(aov_df['aov'].iloc[0]) if not aov_df.empty else 0:,.2f}", None)
+                    k4.metric("Customers", int(customers_df['customers'].iloc[0]) if not customers_df.empty else 0, None)
+                    k5.metric("Fulfilment %", f"{fulfilment_pct:.1f}%", None)
+                    k6.metric("Payment success %", f"{payment_success_pct:.1f}%", None)
+                    # Key insights (2–3 bullets)
+                    insight_bullets = []
+                    if delta_gmv is not None and delta_gmv != 0:
+                        insight_bullets.append(f"**GMV** is {delta_gmv:+.1f}% vs previous period.")
+                    if delta_orders is not None and delta_orders != 0:
+                        insight_bullets.append(f"**Orders** are {delta_orders:+.1f}% vs previous period.")
+                    sql_top_cat_insight = """
+                    SELECT COALESCE(p.category,'Unknown') AS category, COALESCE(SUM(o.total_price),0) AS revenue
+                    FROM orders o LEFT JOIN products p ON p.name=o.product_name AND p.seller_email=o.seller_email
+                    WHERE o.created_at BETWEEN %s AND %s GROUP BY COALESCE(p.category,'Unknown') ORDER BY revenue DESC LIMIT 1
+                    """
+                    top_cat_df = _admin_query(sql_top_cat_insight, params_window)
+                    if not top_cat_df.empty and top_cat_df['revenue'].iloc[0] > 0:
+                        top_cat = top_cat_df['category'].iloc[0]
+                        insight_bullets.append(f"**Top category by revenue:** {top_cat}.")
+                    if fulfilment_pct < 80 and eligible > 0:
+                        insight_bullets.append(f"**Fulfilment rate** is below 80%; review Operations tab.")
+                    if payment_success_pct < 90 and pay_tot > 0:
+                        insight_bullets.append(f"**Payment success** below 90%; check Finance tab.")
+                    if insight_bullets:
+                        with st.expander("💡 Key insights (decision-support)"):
+                            for b in insight_bullets[:5]:
+                                st.markdown(f"- {b}")
+                    st.markdown("---")
+
+                    tab_overview, tab_ops, tab_finance, tab_sellers, tab_products, tab_quality = st.tabs(
+                        ["📌 Overview", "🛠️ Operations", "💳 Finance", "🏪 Sellers", "🛍️ Products", "🧪 Data Quality"]
+                    )
+
+                    # -------------------- OVERVIEW (Trend → Drivers → Pipeline → Detail) --------------------
+                    with tab_overview:
+                        st.subheader("Platform snapshot & trend")
+
+                        c1, c2, c3, c4, c5 = st.columns(5)
+                        c1.metric("GMV (Delivered)", f"₹{gmv_val:,.2f}")
+                        c2.metric("Orders", orders_val)
+                        c3.metric("AOV", f"₹{float(aov_df['aov'].iloc[0]) if not aov_df.empty else 0:,.2f}")
+                        c4.metric("Customers", int(customers_df['customers'].iloc[0]) if not customers_df.empty else 0)
+                        c5.metric("Sellers", int(sellers_df['sellers'].iloc[0]) if not sellers_df.empty else 0)
+
+                        with st.expander("Show SQL for KPI cards"):
+                            _sql_block("GMV (Delivered)", sql_gmv, params_window)
+                            _sql_block("Orders count", sql_orders, params_window)
+                            _sql_block("AOV", sql_aov, params_window)
+                            _sql_block("Customers count", sql_customers, ())
+                            _sql_block("Sellers count", sql_sellers, ())
+                            st.caption("**For MySQL Workbench / SQuirreL:** Use literal dates (no `%s`). Example for GMV with current dashboard date range:")
+                            workbench_gmv = f"""USE vastra;
+
+SELECT COALESCE(SUM(total_price), 0) AS gmv
+FROM orders
+WHERE status = 'Delivered'
+  AND created_at BETWEEN '{start_dt:%Y-%m-%d %H:%M:%S}' AND '{end_dt:%Y-%m-%d %H:%M:%S}';"""
+                            st.code(workbench_gmv, language="sql")
+
                         st.divider()
-                        
-                        # Charts Row 1
-                        col1, col2 = st.columns(2)
-                        
-                        with col1:
-                            st.subheader("Orders by Status")
-                            if kpis['orders_by_status']:
-                                status_df = pd.DataFrame(kpis['orders_by_status'])
-                                fig = px.pie(status_df, values='count', names='status',
-                                            title="Platform Order Status Distribution")
-                                st.plotly_chart(fig, use_container_width=True)
+                        st.subheader("Trend analysis (revenue & orders over time)")
+                        sql_rev_trend = """
+                        SELECT DATE_FORMAT(created_at, '%Y-%m') AS month, COALESCE(SUM(total_price),0) AS revenue, COUNT(*) AS orders
+                        FROM orders WHERE created_at BETWEEN %s AND %s
+                        GROUP BY DATE_FORMAT(created_at, '%Y-%m') ORDER BY month
+                        """
+                        rev_df = _admin_query(sql_rev_trend, params_window)
+                        if rev_df.empty:
+                            st.info("No revenue trend data in the selected window.")
+                        else:
+                            fig = go.Figure()
+                            fig.add_trace(go.Scatter(x=rev_df["month"], y=rev_df["revenue"], name="Revenue (₹)", line=dict(width=2), mode="lines+markers"))
+                            fig.add_trace(go.Scatter(x=rev_df["month"], y=rev_df["orders"], name="Orders", yaxis="y2", line=dict(width=2), mode="lines+markers"))
+                            fig.update_layout(title="Revenue & order trend (line chart)", xaxis_title="Month", yaxis_title="Revenue (₹)", yaxis2=dict(title="Orders", overlaying="y", side="right"), hovermode="x unified")
+                            st.plotly_chart(fig, use_container_width=True)
+                        _sql_block("Monthly revenue trend", sql_rev_trend, params_window)
+
+                        st.divider()
+                        st.subheader("Performance & incentive view (by region)")
+                        st.caption("Select a city/region to update all visuals below. Use for team performance and regional impact.")
+                        # Distinct regions from orders (last part of address after comma, or full address)
+                        sql_regions = """
+                        SELECT DISTINCT TRIM(SUBSTRING_INDEX(TRIM(address), ',', -1)) AS region
+                        FROM orders
+                        WHERE address IS NOT NULL AND TRIM(address) != '' AND created_at BETWEEN %s AND %s
+                        ORDER BY region
+                        """
+                        regions_df = _admin_query(sql_regions, params_window)
+                        region_options = ["All"] + (regions_df["region"].astype(str).tolist() if not regions_df.empty else [])
+                        selected_region = st.selectbox("City / Region", options=region_options, key="overview_region_filter")
+                        params_region = params_window if selected_region == "All" else params_window + (selected_region.strip(),)
+                        region_suffix = "" if selected_region == "All" else " AND TRIM(SUBSTRING_INDEX(TRIM(o.address), ',', -1)) = %s"
+
+                        # Row 1: Line chart (left) + Pie chart (right)
+                        sql_line_region = """
+                        SELECT DATE_FORMAT(o.created_at, '%Y-%m') AS month, COALESCE(SUM(o.total_price),0) AS revenue, COUNT(*) AS orders
+                        FROM orders o
+                        WHERE o.created_at BETWEEN %s AND %s
+                        """ + region_suffix + """
+                        GROUP BY DATE_FORMAT(o.created_at, '%Y-%m') ORDER BY month
+                        """
+                        sql_pie_region = """
+                        SELECT o.status AS name, COUNT(*) AS count
+                        FROM orders o
+                        WHERE o.created_at BETWEEN %s AND %s
+                        """ + region_suffix + """
+                        GROUP BY o.status ORDER BY count DESC
+                        """
+                        line_reg_df = _admin_query(sql_line_region, params_region)
+                        pie_reg_df = _admin_query(sql_pie_region, params_region)
+                        viz_col1, viz_col2 = st.columns(2)
+                        with viz_col1:
+                            st.markdown("**Revenue & orders over time**")
+                            if line_reg_df.empty:
+                                st.info("No data for this region/period.")
                             else:
-                                st.info("No order status data")
-                        
-                        with col2:
-                            st.subheader("Monthly Revenue Trend")
-                            if kpis['monthly_revenue']:
-                                monthly_df = pd.DataFrame(kpis['monthly_revenue'])
-                                fig = px.bar(monthly_df, x='month', y='revenue',
-                                           title="Platform Revenue by Month",
-                                           labels={'revenue': 'Revenue (₹)', 'month': 'Month'})
-                                st.plotly_chart(fig, use_container_width=True)
+                                fig_line = go.Figure()
+                                fig_line.add_trace(go.Scatter(x=line_reg_df["month"], y=line_reg_df["revenue"], name="Revenue (₹)", line=dict(width=2), mode="lines+markers"))
+                                fig_line.add_trace(go.Scatter(x=line_reg_df["month"], y=line_reg_df["orders"], name="Orders", yaxis="y2", line=dict(width=2), mode="lines+markers"))
+                                fig_line.update_layout(title="Trend (region filter applied)", xaxis_title="Month", yaxis_title="Revenue (₹)", yaxis2=dict(title="Orders", overlaying="y", side="right"), hovermode="x unified", height=350)
+                                st.plotly_chart(fig_line, use_container_width=True)
+                        with viz_col2:
+                            st.markdown("**Order status mix**")
+                            if pie_reg_df.empty:
+                                st.info("No data for this region/period.")
                             else:
-                                st.info("No monthly revenue data")
-                        
-                        st.divider()
-                        
-                        # Top Sellers
-                        st.subheader("Top Sellers by Revenue")
-                        if kpis['top_sellers']:
-                            sellers_df = pd.DataFrame(kpis['top_sellers'])
-                            st.dataframe(sellers_df, use_container_width=True)
-                            fig = px.bar(sellers_df, x='seller_email', y='revenue',
-                                       title="Top Sellers Revenue",
-                                       labels={'revenue': 'Revenue (₹)', 'seller_email': 'Seller Email'})
-                            st.plotly_chart(fig, use_container_width=True)
+                                fig_pie = px.pie(pie_reg_df, values="count", names="name", title="Status mix (region filter applied)")
+                                fig_pie.update_layout(height=350)
+                                st.plotly_chart(fig_pie, use_container_width=True)
+
+                        # Row 2: Bar chart (top products or sellers by revenue in region)
+                        sql_bar_region = """
+                        SELECT o.product_name AS name, COALESCE(SUM(o.total_price),0) AS revenue
+                        FROM orders o
+                        WHERE o.created_at BETWEEN %s AND %s
+                        """ + region_suffix + """
+                        GROUP BY o.product_name ORDER BY revenue DESC LIMIT 15
+                        """
+                        bar_reg_df = _admin_query(sql_bar_region, params_region)
+                        st.markdown("**Top products by revenue (region)**")
+                        if bar_reg_df.empty:
+                            st.info("No data for this region/period.")
                         else:
-                            st.info("No seller data available")
-                        
-                        st.divider()
-                        
-                        # Top Products
-                        st.subheader("Top Products Platform-Wide")
-                        if kpis['top_products']:
-                            products_df = pd.DataFrame(kpis['top_products'])
-                            st.dataframe(products_df, use_container_width=True)
-                            fig = px.bar(products_df, x='product_name', y='revenue',
-                                       title="Top Products Revenue",
-                                       labels={'revenue': 'Revenue (₹)', 'product_name': 'Product'})
-                            st.plotly_chart(fig, use_container_width=True)
+                            fig_bar = px.bar(bar_reg_df, x="name", y="revenue", title="Top 15 products by revenue", labels={"name": "Product", "revenue": "Revenue (₹)"}, color="revenue", color_continuous_scale="Blues")
+                            fig_bar.update_layout(xaxis_tickangle=-45, height=380)
+                            st.plotly_chart(fig_bar, use_container_width=True)
+
+                        # Row 3: Supporting viz (payment method mix for region)
+                        sql_sup_region = """
+                        SELECT COALESCE(p.payment_method,'Unknown') AS method, COUNT(*) AS orders
+                        FROM orders o
+                        LEFT JOIN payments p ON p.payment_id = o.payment_id
+                        WHERE o.created_at BETWEEN %s AND %s
+                        """ + region_suffix + """
+                        GROUP BY COALESCE(p.payment_method,'Unknown') ORDER BY orders DESC
+                        """
+                        sup_reg_df = _admin_query(sql_sup_region, params_region)
+                        st.markdown("**Payment method mix (region)**")
+                        if sup_reg_df.empty:
+                            st.info("No data for this region/period.")
                         else:
-                            st.info("No product data available")
-                        
-                        st.divider()
-                        
-                        # Payment Status
-                        st.subheader("Payment Status Distribution")
-                        if kpis['payment_status']:
-                            payment_df = pd.DataFrame(kpis['payment_status'])
-                            st.dataframe(payment_df, use_container_width=True)
-                            fig = px.pie(payment_df, values='count', names='payment_status',
-                                        title="Payment Status Distribution")
-                            st.plotly_chart(fig, use_container_width=True)
+                            fig_sup = px.bar(sup_reg_df, x="method", y="orders", title="Orders by payment method", labels={"method": "Payment method", "orders": "Orders"}, color="orders", color_continuous_scale="Greens")
+                            fig_sup.update_layout(height=320)
+                            st.plotly_chart(fig_sup, use_container_width=True)
+
+                        # Row 3b: Top sellers in this region + Category mix (side by side)
+                        sql_sellers_region = """
+                        SELECT o.seller_email AS name, COALESCE(SUM(o.total_price),0) AS revenue, COUNT(*) AS orders
+                        FROM orders o
+                        WHERE o.created_at BETWEEN %s AND %s
+                        """ + region_suffix + """
+                        GROUP BY o.seller_email ORDER BY revenue DESC LIMIT 10
+                        """
+                        sql_cat_region = """
+                        SELECT COALESCE(p.category,'Unknown') AS category, COALESCE(SUM(o.total_price),0) AS revenue, COUNT(*) AS orders
+                        FROM orders o
+                        LEFT JOIN products p ON p.name = o.product_name AND p.seller_email = o.seller_email
+                        WHERE o.created_at BETWEEN %s AND %s
+                        """ + region_suffix + """
+                        GROUP BY COALESCE(p.category,'Unknown') ORDER BY revenue DESC
+                        """
+                        sellers_reg_df = _admin_query(sql_sellers_region, params_region)
+                        cat_reg_df = _admin_query(sql_cat_region, params_region)
+                        reg_col1, reg_col2 = st.columns(2)
+                        with reg_col1:
+                            st.markdown("**Top sellers in this region**")
+                            if sellers_reg_df.empty:
+                                st.info("No data for this region/period.")
+                            else:
+                                fig_sellers = px.bar(sellers_reg_df, x="name", y="revenue", title="Revenue by seller (region)", labels={"name": "Seller", "revenue": "Revenue (₹)"}, color="revenue", color_continuous_scale="Teal")
+                                fig_sellers.update_layout(xaxis_tickangle=-45, height=320)
+                                st.plotly_chart(fig_sellers, use_container_width=True)
+                        with reg_col2:
+                            st.markdown("**Category mix (region)**")
+                            if cat_reg_df.empty:
+                                st.info("No data for this region/period.")
+                            else:
+                                fig_cat = px.pie(cat_reg_df, values="revenue", names="category", title="Revenue by category (region)")
+                                fig_cat.update_layout(height=320)
+                                st.plotly_chart(fig_cat, use_container_width=True)
+
+                        # Row 3c: Orders by day of week (region)
+                        sql_dow_region = """
+                        SELECT DAYNAME(o.created_at) AS day_name, DAYOFWEEK(o.created_at) AS dow, COUNT(*) AS orders
+                        FROM orders o
+                        WHERE o.created_at BETWEEN %s AND %s
+                        """ + region_suffix + """
+                        GROUP BY day_name, dow ORDER BY dow
+                        """
+                        dow_reg_df = _admin_query(sql_dow_region, params_region)
+                        st.markdown("**Orders by day of week (region)**")
+                        if dow_reg_df.empty:
+                            st.info("No data for this region/period.")
                         else:
-                            st.info("No payment data available")
-                        
+                            dow_reg_df = dow_reg_df.sort_values("dow")
+                            fig_dow = px.bar(dow_reg_df, x="day_name", y="orders", title="Order pattern by day (region)", labels={"day_name": "Day", "orders": "Orders"}, color="orders", color_continuous_scale="Purples")
+                            fig_dow.update_layout(height=300)
+                            st.plotly_chart(fig_dow, use_container_width=True)
+
+                        # Row 3d: Bubble map – orders/revenue by region (all regions in date range)
+                        sql_map_region = """
+                        SELECT TRIM(SUBSTRING_INDEX(TRIM(o.address), ',', -1)) AS region,
+                               COUNT(*) AS orders, COALESCE(SUM(o.total_price),0) AS revenue
+                        FROM orders o
+                        WHERE o.address IS NOT NULL AND TRIM(o.address) != '' AND o.created_at BETWEEN %s AND %s
+                        GROUP BY TRIM(SUBSTRING_INDEX(TRIM(o.address), ',', -1))
+                        ORDER BY orders DESC
+                        """
+                        map_reg_df = _admin_query(sql_map_region, params_window)
+                        REGION_LATLON = {
+                            "Mumbai": (19.0760, 72.8777), "Delhi": (28.7041, 77.1025), "Bangalore": (12.9716, 77.5946),
+                            "Kolkata": (22.5726, 88.3639), "Chennai": (13.0827, 80.2707), "Hyderabad": (17.3850, 78.4867),
+                            "Pune": (18.5204, 73.8567), "Ahmedabad": (23.0225, 72.5714), "Lucknow": (26.8467, 80.9462),
+                            "Indore": (22.7196, 75.8577), "Jaipur": (26.9124, 75.7873), "Chandigarh": (30.7333, 76.7794),
+                            "Noida": (28.5355, 77.3910), "Gurugram": (28.4595, 77.0266), "Gurgaon": (28.4595, 77.0266),
+                            "Thane": (19.2183, 72.9781), "Nav Mumbai": (19.0330, 73.0297), "Ludhiana": (30.9010, 75.8573),
+                            "Bhopal": (23.2599, 77.4126), "Patna": (25.5941, 85.1376), "Kochi": (9.9312, 76.2673),
+                            "Coimbatore": (11.0168, 76.9558), "Nagpur": (21.1458, 79.0882), "Vadodara": (22.3072, 73.1812),
+                            "Surat": (21.1702, 72.8311), "Faridabad": (28.4089, 77.3178), "Ghaziabad": (28.6692, 77.4538),
+                            "Default Address": (20.5937, 78.9629),
+                        }
+                        if not map_reg_df.empty:
+                            map_reg_df = map_reg_df.copy()
+                            _center = (20.5937, 78.9629)
+                            map_reg_df["lat"] = map_reg_df["region"].astype(str).str.strip().map(lambda r: REGION_LATLON.get(r, _center)[0])
+                            map_reg_df["lon"] = map_reg_df["region"].astype(str).str.strip().map(lambda r: REGION_LATLON.get(r, _center)[1])
+                            map_reg_df["size"] = (map_reg_df["orders"].clip(lower=1) * 3).astype(int)
+                            fig_map = px.scatter_geo(map_reg_df, lat="lat", lon="lon", size="size", hover_name="region",
+                                                    hover_data={"orders": True, "revenue": True, "lat": False, "lon": False, "size": False},
+                                                    title="Orders by region (bubble map)")
+                            fig_map.update_geos(scope="asia", center=dict(lat=20, lon=78), lataxis_range=[8, 35], lonaxis_range=[68, 97], showcountries=True)
+                            fig_map.update_layout(height=420, margin=dict(l=0, r=0, t=40, b=0))
+                            st.markdown("**Orders by region (bubble map)**")
+                            st.caption("Bubble size = order count. Hover for region, orders, revenue. Based on order address (last segment).")
+                            st.plotly_chart(fig_map, use_container_width=True)
+                        else:
+                            st.markdown("**Orders by region (bubble map)**")
+                            st.info("No order addresses in this date range for the map.")
+
+                        # Row 4: Detailed order view table (filtered by region)
+                        sql_table_region = """
+                        SELECT o.order_id, o.created_at, o.status, o.address, o.customer_email, o.seller_email, o.product_name, o.quantity, o.total_price
+                        FROM orders o
+                        WHERE o.created_at BETWEEN %s AND %s
+                        """ + region_suffix + """
+                        ORDER BY o.created_at DESC LIMIT 500
+                        """
+                        table_reg_df = _admin_query(sql_table_region, params_region)
+                        st.markdown("**Detailed order view (region filter applied)**")
+                        if table_reg_df.empty:
+                            st.info("No orders for this region/period.")
+                        else:
+                            st.caption(f"Showing up to 500 orders. Region: **{selected_region}**. All visuals above update with this selection.")
+                            st.dataframe(table_reg_df, use_container_width=True, hide_index=True)
+
                         st.divider()
-                        
-                        # Additional Metrics
-                        col1, col2 = st.columns(2)
-                        with col1:
-                            st.metric("Average Order Value", f"₹{kpis['avg_order_value']:.2f}")
-                        with col2:
-                            st.info("💡 This dashboard updates in real-time as data changes in the database.")
-                    else:
-                        st.error("Unable to fetch analytics data")
+                        sql_status = """
+                        SELECT status, COUNT(*) AS count FROM orders WHERE created_at BETWEEN %s AND %s
+                        GROUP BY status ORDER BY count DESC
+                        """
+                        status_df = _admin_query(sql_status, params_window)
+                        st.subheader("Order pipeline (by status)")
+                        if status_df.empty:
+                            st.info("No orders in the selected window.")
+                        else:
+                            colA, colB = st.columns(2)
+                            with colA:
+                                st.dataframe(status_df, use_container_width=True, hide_index=True)
+                            with colB:
+                                fig = px.pie(status_df, values="count", names="status", title="Orders by Status")
+                                st.plotly_chart(fig, use_container_width=True)
+                        _sql_block("Orders by status", sql_status, params_window)
+
+                        st.divider()
+                        sql_pay = """
+                        SELECT payment_status, COUNT(*) AS count, COALESCE(SUM(amount),0) AS amount
+                        FROM payments WHERE payment_date BETWEEN %s AND %s GROUP BY payment_status ORDER BY count DESC
+                        """
+                        pay_df = _admin_query(sql_pay, params_window)
+                        st.subheader("Payments funnel")
+                        if pay_df.empty:
+                            st.info("No payments in the selected window.")
+                        else:
+                            colP1, colP2 = st.columns(2)
+                            with colP1:
+                                st.dataframe(pay_df, use_container_width=True, hide_index=True)
+                            with colP2:
+                                fig = px.pie(pay_df, values="count", names="payment_status", title="Payments by Status")
+                                st.plotly_chart(fig, use_container_width=True)
+                        _sql_block("Payments by status", sql_pay, params_window)
+
+                        st.divider()
+                        st.subheader("Orders by day of week (pattern)")
+                        sql_heatmap = """
+                        SELECT DAYNAME(created_at) AS day_name, DAYOFWEEK(created_at) AS dow, COUNT(*) AS orders
+                        FROM orders WHERE created_at BETWEEN %s AND %s
+                        GROUP BY day_name, dow ORDER BY dow
+                        """
+                        heat_df = _admin_query(sql_heatmap, params_window)
+                        if heat_df.empty:
+                            st.info("No orders in the selected window.")
+                        else:
+                            heat_df = heat_df.sort_values("dow")
+                            fig = px.bar(heat_df, x="day_name", y="orders", title="Orders by day of week (pattern)", labels={"day_name": "Day", "orders": "Orders"}, color="orders", color_continuous_scale="Blues")
+                            st.plotly_chart(fig, use_container_width=True)
+                        _sql_block("Orders by day", sql_heatmap, params_window)
+
+                        st.divider()
+                        st.subheader("Detailed order view (drill-down)")
+                        sql_detail = """
+                        SELECT o.order_id, o.created_at, o.status, o.customer_email, o.seller_email, o.product_name, o.quantity, o.total_price
+                        FROM orders o WHERE o.created_at BETWEEN %s AND %s ORDER BY o.created_at DESC LIMIT 500
+                        """
+                        detail_df = _admin_query(sql_detail, params_window)
+                        if detail_df.empty:
+                            st.info("No orders in the selected window.")
+                        else:
+                            st.caption("Last 500 orders in range. Status indicates stage; use filters above for drill-down. Export via Data Quality tab.")
+                            st.dataframe(detail_df, use_container_width=True, hide_index=True)
+                        _sql_block("Detail orders", sql_detail, params_window)
+
+                    # -------------------- OPERATIONS --------------------
+                    with tab_ops:
+                        st.subheader("Ops health & bottlenecks")
+
+                        sql_age = """
+                        SELECT status,
+                               COUNT(*) AS count,
+                               COALESCE(AVG(TIMESTAMPDIFF(HOUR, created_at, NOW())),0) AS avg_age_hours
+                        FROM orders
+                        WHERE status NOT IN ('Delivered','Cancelled') AND created_at BETWEEN %s AND %s
+                        GROUP BY status
+                        ORDER BY avg_age_hours DESC
+                        """
+                        age_df = _admin_query(sql_age, params_window)
+                        st.markdown("**Where are orders stuck? (average age by status)**")
+                        if age_df.empty:
+                            st.info("No active pipeline orders in the selected window.")
+                        else:
+                            fig = px.bar(age_df, x="status", y="avg_age_hours", color="count", title="Avg Age (Hours) by Status")
+                            st.plotly_chart(fig, use_container_width=True)
+                            st.dataframe(age_df, use_container_width=True, hide_index=True)
+                        _sql_block("Avg age by status", sql_age, params_window)
+
+                        st.divider()
+
+                        # Delivery failure reasons (delivery_attempts)
+                        sql_fail_reasons = """
+                        SELECT COALESCE(reason_code, 'Unknown') AS reason_code, COUNT(*) AS count
+                        FROM delivery_attempts
+                        WHERE stage='Delivery' AND outcome='Failed' AND created_at BETWEEN %s AND %s
+                        GROUP BY COALESCE(reason_code, 'Unknown')
+                        ORDER BY count DESC
+                        LIMIT 20
+                        """
+                        fail_df = _admin_query(sql_fail_reasons, params_window)
+                        st.markdown("**Delivery failure reasons (top 20)**")
+                        if fail_df.empty:
+                            st.info("No delivery failures recorded in this window.")
+                        else:
+                            fig = px.bar(fail_df, x="reason_code", y="count", title="Delivery Failure Reasons")
+                            st.plotly_chart(fig, use_container_width=True)
+                            st.dataframe(fail_df, use_container_width=True, hide_index=True)
+                        _sql_block("Delivery failure reasons", sql_fail_reasons, params_window)
+
+                        # RTO volume
+                        sql_rto = """
+                        SELECT COUNT(*) AS rto_initiated
+                        FROM orders
+                        WHERE status='RTO Initiated' AND created_at BETWEEN %s AND %s
+                        """
+                        rto_df = _admin_query(sql_rto, params_window)
+                        st.metric("RTO Initiated (count)", int(rto_df["rto_initiated"].iloc[0] if not rto_df.empty else 0))
+                        _sql_block("RTO count", sql_rto, params_window)
+
+                    # -------------------- FINANCE --------------------
+                    with tab_finance:
+                        st.subheader("Payments & COD aging")
+
+                        sql_cod_aging = """
+                        SELECT
+                          CASE
+                            WHEN TIMESTAMPDIFF(HOUR, o.created_at, NOW()) < 24 THEN '<24h'
+                            WHEN TIMESTAMPDIFF(HOUR, o.created_at, NOW()) < 72 THEN '1-3d'
+                            WHEN TIMESTAMPDIFF(HOUR, o.created_at, NOW()) < 168 THEN '3-7d'
+                            ELSE '7d+'
+                          END AS age_bucket,
+                          COUNT(*) AS orders,
+                          COALESCE(SUM(o.total_price),0) AS amount
+                        FROM orders o
+                        JOIN payments p ON p.payment_id = o.payment_id
+                        WHERE p.payment_method='Cash on Delivery' AND p.payment_status='Pending'
+                          AND o.created_at BETWEEN %s AND %s
+                        GROUP BY age_bucket
+                        ORDER BY orders DESC
+                        """
+                        cod_df = _admin_query(sql_cod_aging, params_window)
+                        st.markdown("**COD pending aging (orders)**")
+                        if cod_df.empty:
+                            st.info("No COD pending orders in this window.")
+                        else:
+                            fig = px.bar(cod_df, x="age_bucket", y="orders", color="amount", title="COD Pending Aging")
+                            st.plotly_chart(fig, use_container_width=True)
+                            st.dataframe(cod_df, use_container_width=True, hide_index=True)
+                        _sql_block("COD pending aging", sql_cod_aging, params_window)
+
+                        st.divider()
+
+                        sql_method_mix = """
+                        SELECT COALESCE(p.payment_method,'Unknown') AS payment_method,
+                               COUNT(*) AS orders,
+                               COALESCE(SUM(o.total_price),0) AS revenue
+                        FROM orders o
+                        LEFT JOIN payments p ON p.payment_id = o.payment_id
+                        WHERE o.created_at BETWEEN %s AND %s
+                        GROUP BY COALESCE(p.payment_method,'Unknown')
+                        ORDER BY revenue DESC
+                        """
+                        mix_df = _admin_query(sql_method_mix, params_window)
+                        st.markdown("**Payment method mix (orders)**")
+                        if not mix_df.empty:
+                            fig = px.pie(mix_df, values="orders", names="payment_method", title="Payment Method Share")
+                            st.plotly_chart(fig, use_container_width=True)
+                            st.dataframe(mix_df, use_container_width=True, hide_index=True)
+                        else:
+                            st.info("No payment method data in this window.")
+                        _sql_block("Payment method mix", sql_method_mix, params_window)
+
+                    # -------------------- SELLERS --------------------
+                    with tab_sellers:
+                        st.subheader("Seller leaderboard & risk")
+
+                        sql_seller_lb = """
+                        SELECT seller_email,
+                               COUNT(*) AS orders,
+                               COALESCE(SUM(total_price),0) AS revenue,
+                               SUM(CASE WHEN status='Cancelled' THEN 1 ELSE 0 END) AS cancelled,
+                               SUM(CASE WHEN status='RTO Initiated' THEN 1 ELSE 0 END) AS rto
+                        FROM orders
+                        WHERE created_at BETWEEN %s AND %s
+                        GROUP BY seller_email
+                        ORDER BY revenue DESC
+                        LIMIT 20
+                        """
+                        seller_lb = _admin_query(sql_seller_lb, params_window)
+                        if seller_lb.empty:
+                            st.info("No seller order data in this window.")
+                        else:
+                            st.dataframe(seller_lb, use_container_width=True, hide_index=True)
+                            fig = px.bar(seller_lb, x="seller_email", y="revenue", title="Top Sellers by Revenue (Orders)")
+                            st.plotly_chart(fig, use_container_width=True)
+                        _sql_block("Top sellers", sql_seller_lb, params_window)
+
+                    # -------------------- PRODUCTS --------------------
+                    with tab_products:
+                        st.subheader("What sells & category mix")
+
+                        sql_top_products = """
+                        SELECT o.product_name,
+                               o.seller_email,
+                               COALESCE(SUM(o.quantity),0) AS units,
+                               COALESCE(SUM(o.total_price),0) AS revenue
+                        FROM orders o
+                        WHERE o.created_at BETWEEN %s AND %s
+                        GROUP BY o.product_name, o.seller_email
+                        ORDER BY revenue DESC
+                        LIMIT 20
+                        """
+                        prod_df = _admin_query(sql_top_products, params_window)
+                        if prod_df.empty:
+                            st.info("No product sales in this window.")
+                        else:
+                            st.dataframe(prod_df, use_container_width=True, hide_index=True)
+                            fig = px.bar(prod_df, x="product_name", y="revenue", title="Top Products by Revenue")
+                            st.plotly_chart(fig, use_container_width=True)
+                        _sql_block("Top products", sql_top_products, params_window)
+
+                        st.divider()
+
+                        sql_category = """
+                        SELECT COALESCE(p.category,'Unknown') AS category,
+                               COUNT(*) AS orders,
+                               COALESCE(SUM(o.total_price),0) AS revenue
+                        FROM orders o
+                        LEFT JOIN products p
+                          ON p.name = o.product_name AND p.seller_email = o.seller_email
+                        WHERE o.created_at BETWEEN %s AND %s
+                        GROUP BY COALESCE(p.category,'Unknown')
+                        ORDER BY revenue DESC
+                        """
+                        cat_df = _admin_query(sql_category, params_window)
+                        st.markdown("**Category mix**")
+                        if not cat_df.empty:
+                            fig = px.pie(cat_df, values="revenue", names="category", title="Revenue by Category")
+                            st.plotly_chart(fig, use_container_width=True)
+                            st.dataframe(cat_df, use_container_width=True, hide_index=True)
+                        else:
+                            st.info("No category data in this window.")
+                        _sql_block("Revenue by category", sql_category, params_window)
+
+                    # -------------------- DATA QUALITY --------------------
+                    with tab_quality:
+                        st.subheader("Data integrity & operational risks")
+
+                        sql_missing_pay = "SELECT COUNT(*) AS cnt FROM orders WHERE payment_id IS NULL"
+                        sql_pay_missing_order = "SELECT COUNT(*) AS cnt FROM payments WHERE order_id IS NULL"
+                        sql_ship_missing_rider = """
+                        SELECT COUNT(*) AS cnt
+                        FROM orders
+                        WHERE status IN ('Shipped','Out for Delivery') AND (delivery_email IS NULL OR delivery_email = '')
+                        """
+                        sql_oot_missing_otp = """
+                        SELECT COUNT(*) AS cnt
+                        FROM orders o
+                        LEFT JOIN delivery_otps d ON d.order_id = o.order_id
+                        WHERE o.status='Out for Delivery' AND (d.otp_code IS NULL OR d.used_at IS NOT NULL)
+                        """
+
+                        m1 = _admin_query(sql_missing_pay, ())
+                        m2 = _admin_query(sql_pay_missing_order, ())
+                        m3 = _admin_query(sql_ship_missing_rider, ())
+                        m4 = _admin_query(sql_oot_missing_otp, ())
+
+                        q1, q2, q3, q4 = st.columns(4)
+                        q1.metric("Orders missing payment_id", int(m1["cnt"].iloc[0] if not m1.empty else 0))
+                        q2.metric("Payments missing order_id", int(m2["cnt"].iloc[0] if not m2.empty else 0))
+                        q3.metric("Shipped/OFD missing rider", int(m3["cnt"].iloc[0] if not m3.empty else 0))
+                        q4.metric("OFD missing active OTP", int(m4["cnt"].iloc[0] if not m4.empty else 0))
+
+                        with st.expander("Show SQL for data quality checks"):
+                            _sql_block("Orders missing payment_id", sql_missing_pay, ())
+                            _sql_block("Payments missing order_id", sql_pay_missing_order, ())
+                            _sql_block("Shipped/OFD missing rider", sql_ship_missing_rider, ())
+                            _sql_block("OFD missing active OTP", sql_oot_missing_otp, ())
+
+                        st.divider()
+
+                        st.markdown("**Export (CSV)**")
+                        sql_export = """
+                        SELECT o.order_id, o.customer_email, o.seller_email, o.delivery_email, o.product_name,
+                               o.quantity, o.total_price, o.status, o.created_at,
+                               p.payment_method, p.payment_status, p.transaction_id
+                        FROM orders o
+                        LEFT JOIN payments p ON p.payment_id = o.payment_id
+                        WHERE o.created_at BETWEEN %s AND %s
+                        ORDER BY o.created_at DESC
+                        LIMIT 5000
+                        """
+                        export_df = _admin_query(sql_export, params_window)
+                        _sql_block("Export orders CSV", sql_export, params_window)
+                        if export_df.empty:
+                            st.info("No rows to export for this date range.")
+                        else:
+                            st.download_button(
+                                "⬇️ Download orders_export.csv",
+                                data=export_df.to_csv(index=False).encode("utf-8"),
+                                file_name="orders_export.csv",
+                                mime="text/csv",
+                            )
                 else:
                     st.error("You don't have permission to view platform analytics")
             
